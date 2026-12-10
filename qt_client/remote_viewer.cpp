@@ -194,6 +194,7 @@ RemoteViewer::SessionResult RemoteViewer::connectOnce()
     }
 
     streamClockStarted = false;
+    pendingCompressedBytes = 0;
     return SessionResult::Connected;
 }
 
@@ -251,6 +252,9 @@ void RemoteViewer::readUntilDrop()
             continue;
         }
 
+        // 一帧可能拆成 SPS 和图像两个包。显示出来之前把这些 H.264 字节加在一起。
+        pendingCompressedBytes += h264Len;
+
         std::vector<DecodedFrame> decodedFrames;
         const bool keyframe = (meta.flags & Protocol::kVideoFlagKeyframe) != 0;
         if (!decoder.decodePacket(h264, h264Len, decodedFrames))
@@ -270,19 +274,29 @@ void RemoteViewer::readUntilDrop()
 
         pace(meta);
 
-        for (DecodedFrame &frame : decodedFrames)
+        if (decodedFrames.empty())
         {
-            QImage image = takeFrameImage(frame);
+            continue;
+        }
+
+        const int compressedBytes = static_cast<int>(std::min<std::size_t>(pendingCompressedBytes, 0x7fffffff));
+        pendingCompressedBytes = 0;
+
+        for (std::size_t index = 0; index < decodedFrames.size(); ++index)
+        {
+            QImage image = takeFrameImage(decodedFrames[index]);
             if (image.isNull())
             {
                 continue;
             }
 
+            // 同一批包只记在最后一帧上，避免一个包解出多帧时把大小重复显示。
+            const int shownBytes = (index + 1 == decodedFrames.size()) ? compressedBytes : 0;
             QMetaObject::invokeMethod(
                 this,
-                [this, image]()
+                [this, image, shownBytes]()
                 {
-                    updateVideoFrame(image);
+                    updateVideoFrame(image, shownBytes);
                 },
                 Qt::QueuedConnection);
         }
@@ -365,7 +379,7 @@ void RemoteViewer::updateFrame(const QByteArray &imageData)
     accountFrame(imageData.size());
 }
 
-void RemoteViewer::updateVideoFrame(QImage image)
+void RemoteViewer::updateVideoFrame(QImage image, int compressedBytes)
 {
     if (image.isNull())
     {
@@ -377,7 +391,7 @@ void RemoteViewer::updateVideoFrame(QImage image)
     imageHeight = image.height();
     lastFrame = std::move(image);
     present(lastFrame);
-    accountFrame(static_cast<int>(lastFrame.sizeInBytes()));
+    accountFrame(compressedBytes);
 }
 
 void RemoteViewer::present(const QImage &image)
@@ -422,11 +436,14 @@ void RemoteViewer::setConnectionStatus(QString status)
 
 void RemoteViewer::updateInfoLabel()
 {
-    const QString text = QString("状态: %1\nFPS: %2\nFrame: %3\nSize: %4 KB\nRes: %5 x %6")
+    const QString compressed = lastFrameSize >= 1024
+                                   ? QString("%1 KB").arg(lastFrameSize / 1024.0, 0, 'f', 1)
+                                   : QString("%1 B").arg(lastFrameSize);
+    const QString text = QString("状态: %1\nFPS: %2\nFrame: %3\nH.264: %4\nRes: %5 x %6")
                              .arg(connectionStatus)
                              .arg(currentFps, 0, 'f', 1)
                              .arg(totalFrameCount)
-                             .arg(lastFrameSize / 1024)
+                             .arg(compressed)
                              .arg(imageWidth)
                              .arg(imageHeight);
 

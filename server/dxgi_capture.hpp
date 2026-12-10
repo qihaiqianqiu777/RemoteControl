@@ -341,6 +341,13 @@ public:
 
         duplication->ReleaseFrame();
 
+        // Desktop Duplication 的纹理里没有光标。形状已经在 updatePointerInfo 里更新，
+        // 这里画进即将编码送出的 BGRA。
+        if (ok)
+        {
+            drawPointerShapeOnPixels(pixels);
+        }
+
         return ok ? CaptureStatus::Frame : CaptureStatus::Error;
     }
 
@@ -487,6 +494,70 @@ public:
         return true;
     }
 
+    // 单色光标：AND 掩码在前，XOR 掩码在后，各占 Height 行。
+    // 0/0 黑，0/1 白，1/0 透明，1/1 反色。
+    bool drawMonochromePointer(
+        std::vector<unsigned char> &pixels,
+        int drawX,
+        int drawY,
+        int cursorWidth,
+        int cursorHeight,
+        int cursorPitch)
+    {
+        const std::size_t needed =
+            static_cast<std::size_t>(cursorPitch) * static_cast<std::size_t>(cursorHeight) * 2;
+        if (pointerShapeBuffer.size() < needed)
+        {
+            return true;
+        }
+
+        const unsigned char *buffer = pointerShapeBuffer.data();
+        for (int row = 0; row < cursorHeight; ++row)
+        {
+            const int dstY = drawY + row;
+            unsigned char bit = 0x80;
+            for (int col = 0; col < cursorWidth; ++col)
+            {
+                const std::size_t andIndex =
+                    static_cast<std::size_t>(row) * static_cast<std::size_t>(cursorPitch) + static_cast<std::size_t>(col / 8);
+                const std::size_t xorIndex =
+                    static_cast<std::size_t>(row + cursorHeight) * static_cast<std::size_t>(cursorPitch) + static_cast<std::size_t>(col / 8);
+                const bool andBit = (buffer[andIndex] & bit) != 0;
+                const bool xorBit = (buffer[xorIndex] & bit) != 0;
+
+                if (dstY >= 0 && dstY < height && (drawX + col) >= 0 && (drawX + col) < width && !(andBit && !xorBit))
+                {
+                    unsigned char *dst = pixels.data() + (static_cast<std::size_t>(dstY) * static_cast<std::size_t>(width) + static_cast<std::size_t>(drawX + col)) * 4;
+                    if (!andBit && !xorBit)
+                    {
+                        dst[0] = dst[1] = dst[2] = 0;
+                    }
+                    else if (!andBit && xorBit)
+                    {
+                        dst[0] = dst[1] = dst[2] = 255;
+                    }
+                    else
+                    {
+                        dst[0] = static_cast<unsigned char>(255 - dst[0]);
+                        dst[1] = static_cast<unsigned char>(255 - dst[1]);
+                        dst[2] = static_cast<unsigned char>(255 - dst[2]);
+                    }
+                    dst[3] = 255;
+                }
+
+                if (bit == 0x01)
+                {
+                    bit = 0x80;
+                }
+                else
+                {
+                    bit = static_cast<unsigned char>(bit >> 1);
+                }
+            }
+        }
+        return true;
+    }
+
     // 把 DXGI Pointer Shape 绘制到 pixels 上
     //
     // pixels:
@@ -543,7 +614,12 @@ public:
             return true;
         }
 
-        // 目前先支持彩色鼠标
+        // 系统箭头经常是单色光标：上半是 AND 掩码，下半是 XOR 掩码，高度字段只算一份。
+        if (pointerShapeInfo.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME)
+        {
+            return drawMonochromePointer(pixels, drawX, drawY, cursorWidth, cursorHeight, cursorPitch);
+        }
+
         if (pointerShapeInfo.Type != DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR &&
             pointerShapeInfo.Type != DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR)
         {

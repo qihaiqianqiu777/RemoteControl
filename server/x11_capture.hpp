@@ -8,6 +8,7 @@
 #include <X11/Xutil.h>
 #include <X11/extensions/XShm.h>
 #include <X11/extensions/Xrandr.h>
+#include <X11/extensions/Xfixes.h>
 
 #include <sys/ipc.h>
 #include <sys/shm.h>
@@ -122,6 +123,11 @@ public:
         if (owned)
         {
             XDestroyImage(frame);
+        }
+        if (converted)
+        {
+            // XShmGetImage 不含光标。XFixes 拿到的是预乘 ARGB，画进送出的 BGRA。
+            drawCursor(pixels);
         }
         return converted ? CaptureStatus::Frame : CaptureStatus::Error;
     }
@@ -338,6 +344,79 @@ private:
         std::free(shmInfo);
         shmInfo = nullptr;
         useShm = false;
+    }
+
+    void drawCursor(std::vector<unsigned char> &pixels)
+    {
+        int eventBase = 0;
+        int errorBase = 0;
+        if (display == nullptr || !XFixesQueryExtension(display, &eventBase, &errorBase))
+        {
+            return;
+        }
+
+        XFixesCursorImage *cursor = XFixesGetCursorImage(display);
+        if (cursor == nullptr || cursor->pixels == nullptr || cursor->width == 0 || cursor->height == 0)
+        {
+            if (cursor != nullptr)
+            {
+                XFree(cursor);
+            }
+            return;
+        }
+
+        // x,y 是热点在根窗口上的位置。图案左上角要再减去热点。
+        const int left = static_cast<int>(cursor->x) - static_cast<int>(cursor->xhot) - originX_;
+        const int top = static_cast<int>(cursor->y) - static_cast<int>(cursor->yhot) - originY_;
+        const int cursorWidth = static_cast<int>(cursor->width);
+        const int cursorHeight = static_cast<int>(cursor->height);
+
+        for (int y = 0; y < cursorHeight; ++y)
+        {
+            const int dstY = top + y;
+            if (dstY < 0 || dstY >= height)
+            {
+                continue;
+            }
+            for (int x = 0; x < cursorWidth; ++x)
+            {
+                const int dstX = left + x;
+                if (dstX < 0 || dstX >= width)
+                {
+                    continue;
+                }
+
+                // 64 位上 unsigned long 是 8 字节，颜色在低 32 位，格式是预乘 ARGB。
+                const unsigned long pixel = cursor->pixels[static_cast<std::size_t>(y) * static_cast<std::size_t>(cursorWidth) + static_cast<std::size_t>(x)];
+                const unsigned char alpha = static_cast<unsigned char>((pixel >> 24) & 0xFF);
+                if (alpha == 0)
+                {
+                    continue;
+                }
+                const unsigned char red = static_cast<unsigned char>((pixel >> 16) & 0xFF);
+                const unsigned char green = static_cast<unsigned char>((pixel >> 8) & 0xFF);
+                const unsigned char blue = static_cast<unsigned char>(pixel & 0xFF);
+
+                unsigned char *dst = pixels.data() + (static_cast<std::size_t>(dstY) * static_cast<std::size_t>(width) + static_cast<std::size_t>(dstX)) * 4;
+                if (alpha == 255)
+                {
+                    dst[0] = blue;
+                    dst[1] = green;
+                    dst[2] = red;
+                    dst[3] = 255;
+                }
+                else
+                {
+                    const float inverse = (255.0f - static_cast<float>(alpha)) / 255.0f;
+                    dst[0] = static_cast<unsigned char>(blue + dst[0] * inverse);
+                    dst[1] = static_cast<unsigned char>(green + dst[1] * inverse);
+                    dst[2] = static_cast<unsigned char>(red + dst[2] * inverse);
+                    dst[3] = 255;
+                }
+            }
+        }
+
+        XFree(cursor);
     }
 
     static int maskShift(unsigned long mask)

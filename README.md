@@ -21,10 +21,10 @@
 * 服务端一个客户端断开后回到监听，进程不退出
 * 收发超时，避免对端连上以后一直不发数据把线程卡住
 * `config.ini` 和命令行配置地址、端口、密钥、帧率、码率
+* 把鼠标指针画进送出的画面。Windows 用 DXGI pointer shape，Linux 用 XFixes。这不是远程控制
 
 还没做：
 
-* 鼠标指针画进画面。`DxgiCapture::drawPointerShapeOnPixels` 已经写了，服务端主循环没有调用它
 * 鼠标远程控制
 * 键盘远程控制
 * 画面缩放后再传输
@@ -249,7 +249,7 @@ cd C:\dev\vcpkg
 sudo apt install build-essential cmake pkg-config \
   qt6-base-dev \
   libavcodec-dev libavutil-dev libswscale-dev libx264-dev \
-  libx11-dev libxext-dev libxrandr-dev
+  libx11-dev libxext-dev libxrandr-dev libxfixes-dev
 ```
 
 ```bash
@@ -394,11 +394,9 @@ H.264 packet
 -> QLabel 显示
 ```
 
-### 4. DXGI 截图不显示鼠标
+### 4. DXGI 纹理本身没有鼠标
 
-DXGI Desktop Duplication 默认画面中不一定包含鼠标指针。
-
-代码里有 `drawPointerShapeOnPixels`，可以用 `GetFramePointerShape` 拿到鼠标形状再画到 BGRA 上。服务端主循环目前没有调用它，所以观看端仍然看不到光标。
+DXGI Desktop Duplication 抓到的桌面纹理默认不含鼠标指针。`captureFrame` 在拷出 BGRA 之后调用 `drawPointerShapeOnPixels`，把 `GetFramePointerShape` 的彩色或单色光标画进去。Linux 上 `XShmGetImage` 同样不含光标，采集后用 XFixes 的预乘 ARGB 光标画进同一块缓冲。观看端不需要再画一次。这只是把指针合成进画面，不能远程移动鼠标。
 
 ---
 

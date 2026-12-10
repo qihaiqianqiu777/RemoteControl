@@ -50,7 +50,7 @@ public:
 
 private slots:
     void updateFrame(const QByteArray &imageData);
-    void updateVideoFrame(QImage image);
+    void updateVideoFrame(QImage image, int compressedBytes);
     void setConnectionStatus(QString status);
 
 private:
@@ -87,6 +87,7 @@ private:
 
     long long totalFrameCount = 0;
     int lastFrameSize = 0;
+    std::size_t pendingCompressedBytes = 0;
     int imageWidth = 0;
     int imageHeight = 0;
     QString connectionStatus = "未连接";

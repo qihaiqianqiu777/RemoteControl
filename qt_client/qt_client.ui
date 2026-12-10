@@ -38,7 +38,7 @@
 }</string>
    </property>
    <property name="text">
-    <string>&lt;html&gt;&lt;head/&gt;&lt;body&gt;&lt;p&gt;FPS: 0.0&lt;/p&gt;&lt;p&gt;Frame: 0&lt;/p&gt;&lt;p&gt;Size: 0 KB&lt;/p&gt;&lt;p&gt;Res: 0 x 0&lt;/p&gt;&lt;/body&gt;&lt;/html&gt;</string>
+    <string>&lt;html&gt;&lt;head/&gt;&lt;body&gt;&lt;p&gt;FPS: 0.0&lt;/p&gt;&lt;p&gt;Frame: 0&lt;/p&gt;&lt;p&gt;H.264: 0 B&lt;/p&gt;&lt;p&gt;Res: 0 x 0&lt;/p&gt;&lt;/body&gt;&lt;/html&gt;</string>
    </property>
   </widget>
   <widget class="QLabel" name="imageLabel">
