@@ -45,7 +45,15 @@ public:
         display = XOpenDisplay(nullptr);
         if (display == nullptr)
         {
-            Log::error("XOpenDisplay failed. Set DISPLAY to an X11 server. Wayland-only sessions are not captured.");
+            const char *wayland = std::getenv("WAYLAND_DISPLAY");
+            if (wayland != nullptr && wayland[0] != '\0')
+            {
+                Log::error("XOpenDisplay failed. WAYLAND_DISPLAY is set, but capture is X11 only. Pure Wayland needs XWayland or is not supported.");
+            }
+            else
+            {
+                Log::error("XOpenDisplay failed. Set DISPLAY to an X11 server.");
+            }
             return false;
         }
 
@@ -155,6 +163,16 @@ public:
     int getHeight() const
     {
         return height;
+    }
+
+    int getOriginX() const
+    {
+        return originX_;
+    }
+
+    int getOriginY() const
+    {
+        return originY_;
     }
 
     void cleanup()

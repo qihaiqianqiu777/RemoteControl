@@ -7,6 +7,7 @@
 #include <QMetaObject>
 
 #include <algorithm>
+#include <cstring>
 #include <utility>
 #include <vector>
 
@@ -74,6 +75,8 @@ RemoteViewer::RemoteViewer(const AppConfig &config, QWidget *parent)
     ui->infoLabel->raise();
 
     fpsTimer.start();
+    setMouseTracking(true);
+    setFocusPolicy(Qt::StrongFocus);
     updateInfoLabel();
 
     if (!decoder.init())
@@ -104,7 +107,9 @@ void RemoteViewer::start()
     recvThread = std::thread([this]()
                              {
                                  int delayMs = 500;
-                                 const QString target = QString::fromStdString(config.host) + ":" + QString::number(config.port);
+                                 const QString target = config.relayHost.empty()
+                                                            ? QString::fromStdString(config.host) + ":" + QString::number(config.port)
+                                                            : QString::fromStdString(config.relayHost) + ":" + QString::number(config.relayPort) + "/" + QString::fromStdString(config.room);
 
                                  while (running)
                                  {
@@ -154,6 +159,14 @@ void RemoteViewer::closeCurrentSocket()
 RemoteViewer::SessionResult RemoteViewer::connectOnce()
 {
     closeCurrentSocket();
+    crypto.reset();
+    controlReady.store(false);
+    captureWidth = 0;
+    captureHeight = 0;
+
+    const bool useRelay = !config.relayHost.empty();
+    const char *host = useRelay ? config.relayHost.c_str() : config.host.c_str();
+    const unsigned short port = useRelay ? config.relayPort : config.port;
 
     const SOCKET sock = SocketUtils::createTcpSocket();
     if (sock == INVALID_SOCKET)
@@ -171,7 +184,7 @@ RemoteViewer::SessionResult RemoteViewer::connectOnce()
         serverSock = sock;
     }
 
-    if (!SocketUtils::connectToServer(sock, config.host.c_str(), config.port))
+    if (!SocketUtils::connectToServer(sock, host, port))
     {
         closeCurrentSocket();
         return SessionResult::ConnectFailed;
@@ -180,7 +193,20 @@ RemoteViewer::SessionResult RemoteViewer::connectOnce()
     SocketUtils::setRecvTimeout(sock, config.recvTimeoutMs);
     SocketUtils::setSendTimeout(sock, config.recvTimeoutMs);
 
-    if (!AuthSession::authenticateClient(sock, config.secret))
+    if (useRelay)
+    {
+        std::vector<char> hello;
+        hello.push_back(2);
+        hello.insert(hello.end(), config.room.begin(), config.room.end());
+        if (config.room.empty() || !SocketUtils::sendPacket(sock, CMD_RELAY_HELLO, hello))
+        {
+            Log::warn("relay hello failed");
+            closeCurrentSocket();
+            return SessionResult::ConnectFailed;
+        }
+    }
+
+    if (!AuthSession::authenticateClient(sock, config.secret, crypto))
     {
         closeCurrentSocket();
         return SessionResult::AuthFailed;
@@ -209,7 +235,7 @@ void RemoteViewer::readUntilDrop()
     while (running)
     {
         Packet packet;
-        if (sock == INVALID_SOCKET || !SocketUtils::recvPacket(sock, packet))
+        if (sock == INVALID_SOCKET || !SocketUtils::recvPacket(sock, packet, &crypto))
         {
             Log::warn("recv packet failed");
             break;
@@ -217,6 +243,28 @@ void RemoteViewer::readUntilDrop()
 
         if (packet.header.cmd == CMD_HEARTBEAT)
         {
+            continue;
+        }
+
+        if (packet.header.cmd == CMD_STREAM_INFO && packet.body.size() >= 16)
+        {
+            int32_t values[4]{};
+            std::memcpy(values, packet.body.data(), sizeof(values));
+            const int captureW = values[0];
+            const int captureH = values[1];
+            const int encodedW = values[2];
+            const int encodedH = values[3];
+            QMetaObject::invokeMethod(
+                this,
+                [this, captureW, captureH, encodedW, encodedH]()
+                {
+                    captureWidth = captureW;
+                    captureHeight = captureH;
+                    frameWidth = encodedW;
+                    frameHeight = encodedH;
+                    controlReady.store(true);
+                },
+                Qt::QueuedConnection);
             continue;
         }
 
@@ -475,4 +523,150 @@ void RemoteViewer::resizeEvent(QResizeEvent *event)
     {
         present(lastFrame);
     }
+}
+
+bool RemoteViewer::mapToCapture(QPointF pos, int &x, int &y) const
+{
+    const int shownW = imageWidth > 0 ? imageWidth : frameWidth;
+    const int shownH = imageHeight > 0 ? imageHeight : frameHeight;
+    const int capW = captureWidth > 0 ? captureWidth : shownW;
+    const int capH = captureHeight > 0 ? captureHeight : shownH;
+    if (shownW <= 0 || shownH <= 0 || ui == nullptr || ui->imageLabel == nullptr)
+    {
+        return false;
+    }
+
+    const double labelW = ui->imageLabel->width();
+    const double labelH = ui->imageLabel->height();
+    const double scale = std::min(labelW / shownW, labelH / shownH);
+    if (scale <= 0)
+    {
+        return false;
+    }
+    const double dispW = shownW * scale;
+    const double dispH = shownH * scale;
+    const double offX = (labelW - dispW) / 2.0;
+    const double offY = (labelH - dispH) / 2.0;
+    const double frameX = (pos.x() - offX) / scale;
+    const double frameY = (pos.y() - offY) / scale;
+    if (frameX < 0 || frameY < 0 || frameX >= shownW || frameY >= shownH)
+    {
+        return false;
+    }
+
+    x = static_cast<int>(frameX * capW / shownW);
+    y = static_cast<int>(frameY * capH / shownH);
+    if (x >= capW)
+    {
+        x = capW - 1;
+    }
+    if (y >= capH)
+    {
+        y = capH - 1;
+    }
+    return true;
+}
+
+void RemoteViewer::sendCommand(int cmd, const std::vector<char> &body)
+{
+    if (!controlReady.load())
+    {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(socketMu);
+    if (serverSock == INVALID_SOCKET || !crypto.enabled())
+    {
+        return;
+    }
+    SocketUtils::sendPacket(serverSock, cmd, body, &crypto);
+}
+
+void RemoteViewer::sendInts(int cmd, std::initializer_list<int32_t> values)
+{
+    std::vector<char> body(values.size() * 4);
+    std::size_t offset = 0;
+    for (int32_t value : values)
+    {
+        std::memcpy(body.data() + offset, &value, 4);
+        offset += 4;
+    }
+    sendCommand(cmd, body);
+}
+
+void RemoteViewer::sendMouseMove(QPointF pos)
+{
+    int x = 0;
+    int y = 0;
+    if (!mapToCapture(pos, x, y))
+    {
+        return;
+    }
+    sendInts(CMD_MOUSE_MOVE, {x, y});
+}
+
+void RemoteViewer::sendMouseButton(Qt::MouseButton button, bool down)
+{
+    int id = 0;
+    if (button == Qt::LeftButton)
+    {
+        id = 1;
+    }
+    else if (button == Qt::MiddleButton)
+    {
+        id = 2;
+    }
+    else if (button == Qt::RightButton)
+    {
+        id = 3;
+    }
+    if (id == 0)
+    {
+        return;
+    }
+    sendInts(CMD_MOUSE_BUTTON, {id, down ? 1 : 0});
+}
+
+void RemoteViewer::mouseMoveEvent(QMouseEvent *event)
+{
+    sendMouseMove(event->position());
+    QWidget::mouseMoveEvent(event);
+}
+
+void RemoteViewer::mousePressEvent(QMouseEvent *event)
+{
+    setFocus();
+    sendMouseMove(event->position());
+    sendMouseButton(event->button(), true);
+    QWidget::mousePressEvent(event);
+}
+
+void RemoteViewer::mouseReleaseEvent(QMouseEvent *event)
+{
+    sendMouseMove(event->position());
+    sendMouseButton(event->button(), false);
+    QWidget::mouseReleaseEvent(event);
+}
+
+void RemoteViewer::wheelEvent(QWheelEvent *event)
+{
+    sendInts(CMD_MOUSE_WHEEL, {event->angleDelta().y()});
+    QWidget::wheelEvent(event);
+}
+
+void RemoteViewer::keyPressEvent(QKeyEvent *event)
+{
+    if (!event->isAutoRepeat())
+    {
+        sendInts(CMD_KEY, {event->key(), 1});
+    }
+    QWidget::keyPressEvent(event);
+}
+
+void RemoteViewer::keyReleaseEvent(QKeyEvent *event)
+{
+    if (!event->isAutoRepeat())
+    {
+        sendInts(CMD_KEY, {event->key(), 0});
+    }
+    QWidget::keyReleaseEvent(event);
 }

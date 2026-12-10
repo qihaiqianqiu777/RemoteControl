@@ -36,6 +36,7 @@ using SOCKET = int;
 #include "log.hpp"
 #include "protocol.hpp"
 #include "read_exact.hpp"
+#include "stream_crypto.hpp"
 
 #include <string>
 
@@ -285,7 +286,7 @@ public:
 
     // 接收一个协议包
     // return : 成功 true, 失败 false;
-    static bool recvPacket(SOCKET socketClient, Packet &packet)
+    static bool recvPacket(SOCKET socketClient, Packet &packet, StreamCipher *crypto = nullptr)
     {
         PacketHeader header{};
         if (!recvAll(socketClient, reinterpret_cast<char *>(&header), sizeof(PacketHeader)))
@@ -307,14 +308,21 @@ public:
         packet.header = header;
         packet.body.resize(static_cast<std::size_t>(header.body_len));
 
-        if (header.body_len == 0)
-        {
-            return true;
-        }
-
-        if (!recvAll(socketClient, packet.body.data(), header.body_len))
+        if (header.body_len > 0 &&
+            !recvAll(socketClient, packet.body.data(), header.body_len))
         {
             return false;
+        }
+
+        if (crypto != nullptr && crypto->enabled())
+        {
+            std::vector<char> plain;
+            if (!crypto->open(packet.header.cmd, packet.body, plain))
+            {
+                Log::warn("decrypt failed");
+                return false;
+            }
+            packet.body = std::move(plain);
         }
 
         return true;
@@ -363,9 +371,10 @@ public:
 
     // 发送一个协议包
     // return: 成功 true, 失败 false
-    static bool sendPacket(SOCKET sock, int cmd, const std::vector<char> &body)
+    static bool sendPacket(SOCKET sock, int cmd, const std::vector<char> &body, StreamCipher *crypto = nullptr)
     {
-        const std::vector<char> packet = Protocol::makePacket(cmd, body);
+        const std::vector<char> payload = (crypto != nullptr && crypto->enabled()) ? crypto->seal(cmd, body) : body;
+        const std::vector<char> packet = Protocol::makePacket(cmd, payload);
 
         return sendAll(
             sock,

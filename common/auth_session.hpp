@@ -8,6 +8,7 @@
 #include "log.hpp"
 #include "protocol.hpp"
 #include "socket_utils.hpp"
+#include "stream_crypto.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -28,12 +29,12 @@
 // 3. 服务端用同样的密钥计算并做常量时间比较
 //
 // 密钥不会出现在数据包里。没有密钥的连接在发画面之前就被关掉。
-// 这拦得住随便连上 9999 的人，拦不住已经能抓包的人：H.264 仍是明文。
+// AUTH_OK 之后 StreamCipher 用这次 nonce 派生会话密钥，后面的包体不再是明文。
 
 class AuthSession
 {
 public:
-    static bool authenticateServer(SOCKET client, const std::string &secret)
+    static bool authenticateServer(SOCKET client, const std::string &secret, StreamCipher &crypto)
     {
         uint8_t nonce[Protocol::kAuthTokenLen];
         if (!fillRandom(nonce, sizeof(nonce)))
@@ -92,10 +93,11 @@ public:
             return false;
         }
 
+        crypto.enable(true, secret, nonce);
         return true;
     }
 
-    static bool authenticateClient(SOCKET server, const std::string &secret)
+    static bool authenticateClient(SOCKET server, const std::string &secret, StreamCipher &crypto)
     {
         Packet challenge;
         if (!SocketUtils::recvPacket(server, challenge))
@@ -141,6 +143,7 @@ public:
             return false;
         }
 
+        crypto.enable(false, secret, reinterpret_cast<const uint8_t *>(challenge.body.data()));
         return true;
     }
 

@@ -773,6 +773,16 @@ public:
         return height;
     }
 
+    int getOriginX() const
+    {
+        return monitorLeft;
+    }
+
+    int getOriginY() const
+    {
+        return monitorTop;
+    }
+
     void cleanup()
     {
 

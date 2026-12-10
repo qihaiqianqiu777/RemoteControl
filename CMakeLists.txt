@@ -34,9 +34,9 @@ if (WIN32)
     set(REMOTE_SOCKET_LIBS ws2_32)
     set(REMOTE_CAPTURE_LIBS d3d11 dxgi)
 else()
-    find_package(X11 REQUIRED COMPONENTS Xext Xrandr Xfixes)
+    find_package(X11 REQUIRED COMPONENTS Xext Xrandr Xfixes Xtst)
     set(REMOTE_SOCKET_LIBS)
-    set(REMOTE_CAPTURE_LIBS X11::X11 X11::Xext X11::Xrandr X11::Xfixes)
+    set(REMOTE_CAPTURE_LIBS X11::X11 X11::Xext X11::Xrandr X11::Xfixes X11::Xtst)
 endif()
 
 find_package(Qt6 REQUIRED COMPONENTS Widgets)
@@ -135,7 +135,7 @@ target_link_libraries(RemoteQtClient
 remote_link_ffmpeg(RemoteQtClient)
 
 # ==============================
-# 采集探针，不参与正常远程桌面流程
+# 采集探针，不参与正常远程桌面流程。Linux 上会多链 XTest，探针本身不注入输入。
 # ==============================
 
 add_executable(CaptureProbe
@@ -151,4 +151,23 @@ target_include_directories(CaptureProbe
 target_link_libraries(CaptureProbe
     PRIVATE
     ${REMOTE_CAPTURE_LIBS}
+)
+
+# ==============================
+# 中继。双方都能连到这台机器时，用它代替直连。
+# ==============================
+
+add_executable(RemoteRelay
+    relay/relay_main.cpp
+)
+
+target_include_directories(RemoteRelay
+    PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/common
+)
+
+target_link_libraries(RemoteRelay
+    PRIVATE
+    Threads::Threads
+    ${REMOTE_SOCKET_LIBS}
 )

@@ -1,8 +1,10 @@
 #include "auth.hpp"
 #include "bmp_utils.hpp"
+#include "chacha20.hpp"
 #include "config.hpp"
 #include "protocol.hpp"
 #include "read_exact.hpp"
+#include "stream_crypto.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -260,6 +262,58 @@ void testReadExact()
     check(readExact(split, buffer, -1) == IoStatus::Error, "negative length", __LINE__);
 }
 
+void testChaChaAndStream()
+{
+    const uint8_t key[32] = {
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+        16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31};
+    const uint8_t zeroKey[32] = {};
+    const uint8_t zeroNonce[12] = {};
+    uint8_t zeroOut[16]{};
+    ChaCha20::crypt(zeroKey, zeroNonce, 0, nullptr, zeroOut, sizeof(zeroOut));
+    check(hex(zeroOut, sizeof(zeroOut)) == "76b8e0ada0f13d90405d6ae55386bd28", "chacha20 zero keystream", __LINE__);
+
+    const uint8_t nonce[12] = {0, 0, 0, 0, 0, 0, 0, 0x4a, 0, 0, 0, 0};
+    const char *text = "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
+    const std::size_t length = std::strlen(text);
+    std::vector<uint8_t> out(length);
+    ChaCha20::crypt(key, nonce, 1, reinterpret_cast<const uint8_t *>(text), out.data(), length);
+    const char *expected =
+        "6e2e359a2568f98041ba0728dd0d6981"
+        "e97e7aec1d4360c20a27afccfd9fae0b"
+        "f91b65c5524733ab8f593dabcd62b357"
+        "1639d624e65152ab8f530c359f0861d8"
+        "07ca0dbf500d6a6156a38e088a22b65e"
+        "52bc514d16ccf806818ce91ab7793736"
+        "5af90bbf74a35be6b40b8eedf2785e42"
+        "874d";
+    check(hex(out.data(), length) == expected, "chacha20 rfc vector", __LINE__);
+
+    std::vector<uint8_t> roundtrip(length);
+    ChaCha20::crypt(key, nonce, 1, out.data(), roundtrip.data(), length);
+    check(std::memcmp(roundtrip.data(), text, length) == 0, "chacha20 roundtrip", __LINE__);
+
+    const std::string secret = "test-secret";
+    uint8_t sessionNonce[32];
+    std::memset(sessionNonce, 7, sizeof(sessionNonce));
+    StreamCipher host;
+    StreamCipher viewer;
+    host.enable(true, secret, sessionNonce);
+    viewer.enable(false, secret, sessionNonce);
+    const std::vector<char> plain = {'h', '2', '6', '4', '\0', 'x'};
+    const std::vector<char> sealed = host.seal(CMD_VIDEO_PACKET, plain);
+    check(sealed.size() == plain.size() + 24, "sealed overhead", __LINE__);
+    std::vector<char> opened;
+    check(viewer.open(CMD_VIDEO_PACKET, sealed, opened), "open sealed", __LINE__);
+    check(opened == plain, "opened bytes", __LINE__);
+    check(!viewer.open(CMD_VIDEO_PACKET, sealed, opened), "replay rejected", __LINE__);
+    std::vector<char> tampered = host.seal(CMD_HEARTBEAT, {'a'});
+    tampered.back() ^= 1;
+    StreamCipher viewer2;
+    viewer2.enable(false, secret, sessionNonce);
+    check(!viewer2.open(CMD_HEARTBEAT, tampered, opened), "tamper rejected", __LINE__);
+}
+
 void testConfig()
 {
     AppConfig defaults;
@@ -328,6 +382,7 @@ int main()
     testVideoMeta();
     testBmp();
     testReadExact();
+    testChaChaAndStream();
     testConfig();
 
     if (g_failed != 0)

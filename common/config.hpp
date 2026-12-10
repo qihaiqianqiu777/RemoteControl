@@ -19,6 +19,10 @@ struct AppConfig
     int fps = 10;
     int bitrate = 3000000;
     int recvTimeoutMs = 5000;
+    int maxWidth = 0;
+    std::string relayHost;
+    unsigned short relayPort = 0;
+    std::string room;
     std::string logLevel = "info";
     std::string logFile = "remote_control.log";
     bool showHelp = false;
@@ -36,16 +40,20 @@ struct AppConfig
         return
             "用法:\n"
             "  RemoteServer.exe    [--config 文件] [--port N] [--secret 密钥]\n"
-            "                      [--fps N] [--bitrate N] [--timeout 毫秒]\n"
+            "                      [--fps N] [--bitrate N] [--max-width N] [--timeout 毫秒]\n"
+            "                      [--relay 主机:端口 --room 房间]\n"
             "                      [--log-level debug|info|warn|error] [--log-file 路径]\n"
             "  RemoteQtClient.exe  [--config 文件] [--host IP或主机名] [--port N] [--secret 密钥]\n"
+            "                      [--relay 主机:端口 --room 房间]\n"
             "                      [--timeout 毫秒] [--log-level ...] [--log-file 路径]\n"
+            "  RemoteRelay.exe     [--port N]\n"
             "\n"
             "默认 host=127.0.0.1 port=9999 fps=10 bitrate=3000000 timeout=5000。\n"
+            "max-width 0 表示按采集分辨率编码。握手之后的包体用会话密钥加密。\n"
             "recv_timeout_ms 允许 3000 到 120000，要比 DXGI 等一帧的 1 秒更长。\n"
             "也可以把同样的键写进 config.ini（由 config.example.ini 复制）。\n"
             "命令行会覆盖文件。secret 至少 8 个字符，启动握手用它，不要提交到 git。\n"
-            "视频内容仍然是明文，这个密钥只是拦住没有密钥的人。";
+            "跨网时双方都加 --relay 和同一个 --room，中继要放在两边都连得上的机器上。";
     }
 
     static std::string missingSecretText()
@@ -294,6 +302,40 @@ private:
                 return true;
             }
             cfg.recvTimeoutMs = parsed;
+            return true;
+        }
+        if (key == "max_width" || key == "max-width")
+        {
+            int parsed = 0;
+            if (!parseInt(value, parsed) || parsed < 0 || parsed > 7680)
+            {
+                cfg.error = "max_width 必须在 0 到 7680 之间，0 表示不缩放";
+                return true;
+            }
+            cfg.maxWidth = parsed;
+            return true;
+        }
+        if (key == "room")
+        {
+            cfg.room = value;
+            return true;
+        }
+        if (key == "relay")
+        {
+            const auto colon = value.rfind(':');
+            if (colon == std::string::npos || colon == 0)
+            {
+                cfg.error = "relay 要写成 主机:端口";
+                return true;
+            }
+            int parsed = 0;
+            if (!parseInt(value.substr(colon + 1), parsed) || parsed <= 0 || parsed > 65535)
+            {
+                cfg.error = "relay 端口必须在 1 到 65535 之间";
+                return true;
+            }
+            cfg.relayHost = value.substr(0, colon);
+            cfg.relayPort = static_cast<unsigned short>(parsed);
             return true;
         }
         if (key == "log_level" || key == "log-level")

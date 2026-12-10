@@ -8,6 +8,7 @@
 
 // 自定义 TCP 帧。magic 只用来区分“这是不是我们的包”，不是登录凭证。
 // 谁能看屏幕由启动时的共享密钥握手决定，见 auth_session.hpp。
+// 握手之后的包体用会话密钥加密，见 stream_crypto.hpp。
 //
 // 字节序沿用最初的实现：按本机小端把结构体原样拷进 TCP。
 // 服务端和客户端都是 Windows x64，测试也在小端上跑。
@@ -54,8 +55,15 @@ enum Cmd
     CMD_AUTH_OK = 102,
     CMD_AUTH_FAIL = 103,
     CMD_HEARTBEAT = 110,      // 画面静止时也保持连接，避免收包超时
+    CMD_STREAM_INFO = 120,    // 采集分辨率和编码分辨率
+    CMD_SET_BITRATE = 130,    // 客户端请求新的码率
+    CMD_RELAY_HELLO = 140,    // 连上中继时的第一包，中继自己消费
     CMD_SCREEN_FRAME = 200,   // 早期 BMP 帧，当前主路径不再发送
     CMD_VIDEO_PACKET = 210,   // VideoPacketMeta + H.264
+    CMD_MOUSE_MOVE = 300,     // 采集坐标系里的绝对位置
+    CMD_MOUSE_BUTTON = 301,   // 1 左 2 中 3 右，以及按下或松开
+    CMD_MOUSE_WHEEL = 302,
+    CMD_KEY = 303,            // Qt 键值，按下或松开
     CMD_DISCONNECT = 600
 };
 

@@ -2,7 +2,7 @@
 
 基于 C++ 的 Windows 远程桌面传输项目。服务端用 DXGI 采集桌面、FFmpeg / libx264 编成 H.264，经 TCP 发给 Qt 客户端解码显示。
 
-项目用来学习 Windows 网络编程、DXGI Desktop Duplication、FFmpeg H.264 和 Qt 显示。当前可以在局域网里连续看一块屏幕，还没有鼠标键盘控制，视频也还是明文。
+项目用来学习 Windows 网络编程、DXGI Desktop Duplication、FFmpeg H.264 和 Qt 显示。可以在局域网里看屏幕并操作键鼠。握手之后的画面和键鼠包是加密的。不在同一局域网时，需要自己跑一个 `RemoteRelay`。
 
 ---
 
@@ -13,6 +13,7 @@
 * Winsock TCP 服务端和 Qt 客户端
 * 自定义数据包，处理粘包和拆包
 * 启动时的共享密钥握手。没有密钥的连接在传画面之前会被关掉
+* 握手之后用 ChaCha20 加密包体，并用 HMAC 校验。包头仍是明文，用来分帧
 * 桌面采集，鼠标在哪块屏就抓哪块屏。Windows 用 DXGI Desktop Duplication，Linux 用 X11 RandR + MIT-SHM
 * BGRA 画面编成 H.264
 * 低延迟编码参数：`ultrafast`、`zerolatency`、`baseline`、不用 B 帧
@@ -21,15 +22,18 @@
 * 服务端一个客户端断开后回到监听，进程不退出
 * 收发超时，避免对端连上以后一直不发数据把线程卡住
 * `config.ini` 和命令行配置地址、端口、密钥、帧率、码率
-* 把鼠标指针画进送出的画面。Windows 用 DXGI pointer shape，Linux 用 XFixes。这不是远程控制
+* 把鼠标指针画进送出的画面。Windows 用 DXGI pointer shape，Linux 用 XFixes
+* 观看端用鼠标和键盘操作被控端。Windows 用 SendInput，Linux 用 XTest。在画面上点击、移动会映射到采集分辨率
+* `--max-width` 在编码前缩小画面。发送变慢时服务端会自动把码率往下调，顺畅后再升回去
+* 直连时可以同时看的客户端不止一个，大家收同一路编码。新客户端接入时会要一个关键帧
+* `RemoteRelay`：双方都主动连到一台都能访问的中继，按房间名配对。中继只转发字节，不保存密钥
 
 还没做：
 
-* 鼠标远程控制
-* 键盘远程控制
-* 画面缩放后再传输
-* 同时服务多个客户端。同一块屏幕的 Desktop Duplication 只能有一个消费者，所以现在是一个接一个，而不是并行
-* TLS。握手只证明客户端知道密钥，H.264 本身仍然是明文
+* 纯 Wayland 采集。没有 X11 / XWayland 时抓不到屏幕，也没有 PipeWire / xdg-desktop-portal
+* 自动 NAT 穿透（STUN、ICE、UPnP）。没有一台双方都连得上的中继时，两个内网机器还是连不上
+* 一个中继房间同时转发给多个观看端。中继现在是一个房间一对主机和观看端
+* 用证书的 TLS。现在是共享密钥派生的 ChaCha20，不是 PKI
 
 ---
 
@@ -78,6 +82,9 @@ RemoteControl
 │   ├── remote_viewer.h
 │   ├── remote_viewer.cpp
 │   └── qt_client.ui
+│
+├── relay
+│   └── relay_main.cpp         # RemoteRelay，房间配对后双向转发
 │
 ├── tools
 │   └── capture_text.cpp       # 实验探针 CaptureProbe，只存一张 bmp，不参与传输
@@ -157,7 +164,9 @@ struct VideoPacketMeta
 成功后才开始采集和编码
 ```
 
-密钥不会放进数据包。抓包的人仍然能直接看到 H.264，这不是 TLS。
+密钥不会放进数据包。比较通过之后，两边用这次 nonce 派生会话密钥。之后每个包体是计数器、ChaCha20 密文和 16 字节 HMAC。重放和改一个字节都会被丢掉。包头里的命令号和长度仍然看得见，所以这不是 TLS，但抓包的人看不到画面和键鼠内容。
+
+观看端把鼠标和键盘打成 `CMD_MOUSE_*` / `CMD_KEY`。坐标是采集画面里的像素，服务端再加上屏幕原点后注入本机。
 
 画面静止时服务端发心跳，避免客户端的接收超时把正常的静止桌面当成断线。
 
@@ -249,7 +258,7 @@ cd C:\dev\vcpkg
 sudo apt install build-essential cmake pkg-config \
   qt6-base-dev \
   libavcodec-dev libavutil-dev libswscale-dev libx264-dev \
-  libx11-dev libxext-dev libxrandr-dev libxfixes-dev
+  libx11-dev libxext-dev libxrandr-dev libxfixes-dev libxtst-dev
 ```
 
 ```bash
@@ -336,6 +345,22 @@ cmake --build build --config Debug --target protocol_tests
 ```
 
 另一台机器把 `--host` 换成服务端的 IP，并且那台机器自己要有 X11 才能显示窗口。服务端机器必须有 X11，否则没有画面可抓。
+
+缩小后再传：
+
+```bash
+./build/RemoteServer --secret your-shared-secret --max-width 1280
+```
+
+不在同一局域网、又没有端口映射时，在一台两边都连得上的机器上启动中继，主机和观看端都向外连：
+
+```bash
+./build/RemoteRelay --port 9999
+./build/RemoteServer --secret your-shared-secret --relay 中继主机:9999 --room demo
+./build/RemoteQtClient --secret your-shared-secret --relay 中继主机:9999 --room demo
+```
+
+中继不代替打洞。它只是一个你自己放在公网或跳板上的 TCP 转发。一个房间同时只接一个主机和一个观看端。
 
 ---
 
