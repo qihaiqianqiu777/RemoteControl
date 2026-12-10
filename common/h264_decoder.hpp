@@ -6,6 +6,9 @@
 #include <string>
 #include <cstdint>
 #include <cstring>
+#include <cstddef>
+
+#include "log.hpp"
 
 // FFmpeg 是 C 语言库。
 extern "C"
@@ -113,16 +116,16 @@ public:
 
         if (!codec)
         {
-            std::cout << "H264 decoder not found" << std::endl;
+            LogLine(LogLevel::Error) << "H264 decoder not found" << std::endl;
             return false;
         }
-        std::cout << "use decoder: " << codec->name << std::endl;
+        LogLine(LogLevel::Info) << "use decoder: " << codec->name << std::endl;
 
         codecCtx.reset(avcodec_alloc_context3(codec));
 
         if (!codecCtx)
         {
-            std::cout << "avcodec_alloc_context3 failed" << std::endl;
+            LogLine(LogLevel::Error) << "avcodec_alloc_context3 failed" << std::endl;
             return false;
         }
 
@@ -130,7 +133,7 @@ public:
 
         if (ret < 0)
         {
-            std::cout << "avcodec_open2 decoder failed: "
+            LogLine(LogLevel::Error) << "avcodec_open2 decoder failed: "
                       << ffmpegDecodeErrorToString(ret)
                       << std::endl;
 
@@ -141,7 +144,7 @@ public:
 
         if (!frame)
         {
-            std::cout << "av_frame_alloc failed" << std::endl;
+            LogLine(LogLevel::Error) << "av_frame_alloc failed" << std::endl;
             cleanup();
             return false;
         }
@@ -149,14 +152,14 @@ public:
 
         if (!packet)
         {
-            std::cout << "av_packet_alloc failed" << std::endl;
+            LogLine(LogLevel::Error) << "av_packet_alloc failed" << std::endl;
             cleanup();
             return false;
         }
 
         initialized = true;
 
-        std::cout << "H264Decoder init success" << std::endl;
+        LogLine(LogLevel::Info) << "H264Decoder init success" << std::endl;
 
         return true;
     }
@@ -173,28 +176,42 @@ public:
         const std::vector<char> &h264Data,
         std::vector<DecodedFrame> &outFrames)
     {
+        return decodePacket(h264Data.data(), h264Data.size(), outFrames);
+    }
+
+    bool decodePacket(
+        const char *h264Data,
+        std::size_t h264Size,
+        std::vector<DecodedFrame> &outFrames)
+    {
         outFrames.clear();
 
         if (!initialized)
         {
-            std::cout << "decoder not initialized" << std::endl;
+            LogLine(LogLevel::Error) << "decoder not initialized" << std::endl;
             return false;
         }
 
-        if (h264Data.empty())
+        if (h264Size == 0)
         {
             return true;
+        }
+
+        if (h264Data == nullptr)
+        {
+            LogLine(LogLevel::Error) << "decoder packet is null" << std::endl;
+            return false;
         }
 
         av_packet_unref(packet.get());
 
         int ret = av_new_packet(
             packet.get(),
-            static_cast<int>(h264Data.size()));
+            static_cast<int>(h264Size));
 
         if (ret < 0)
         {
-            std::cout << "av_new_packet failed: "
+            LogLine(LogLevel::Error) << "av_new_packet failed: "
                       << ffmpegDecodeErrorToString(ret)
                       << std::endl;
             return false;
@@ -202,8 +219,8 @@ public:
 
         std::memcpy(
             packet->data,
-            h264Data.data(),
-            h264Data.size());
+            h264Data,
+            h264Size);
 
         ret = avcodec_send_packet(codecCtx.get(), packet.get());
 
@@ -211,7 +228,7 @@ public:
 
         if (ret < 0)
         {
-            std::cout << "avcodec_send_packet failed: "
+            LogLine(LogLevel::Error) << "avcodec_send_packet failed: "
                       << ffmpegDecodeErrorToString(ret)
                       << std::endl;
             return false;
@@ -242,7 +259,7 @@ public:
 
             if (ret < 0)
             {
-                std::cout << "avcodec_receive_frame failed: "
+                LogLine(LogLevel::Error) << "avcodec_receive_frame failed: "
                           << ffmpegDecodeErrorToString(ret)
                           << std::endl;
                 return false;
@@ -288,7 +305,7 @@ private:
 
         if (frameWidth <= 0 || frameHeight <= 0)
         {
-            std::cout << "invalid decoded frame size" << std::endl;
+            LogLine(LogLevel::Error) << "invalid decoded frame size" << std::endl;
             return false;
         }
 
@@ -322,7 +339,7 @@ private:
         );
         if (!swsCtx)
         {
-            std::cout << "sws_getContext decoder failed" << std::endl;
+            LogLine(LogLevel::Error) << "sws_getContext decoder failed" << std::endl;
             return false;
         }
 
@@ -330,7 +347,7 @@ private:
         cachedHeight = frameHeight;
         cachedFormat = frameFormat;
 
-        std::cout << "decoder sws context created: "
+        LogLine(LogLevel::Info) << "decoder sws context created: "
                   << frameWidth << "x" << frameHeight
                   << std::endl;
 

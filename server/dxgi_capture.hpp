@@ -1,5 +1,11 @@
 #pragma once
 
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
 #include <Windows.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
@@ -8,6 +14,10 @@
 #include <vector>
 #include <fstream>
 #include <cstring>
+
+#include "bmp_utils.hpp"
+#include "capture_types.hpp"
+#include "log.hpp"
 
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
@@ -38,13 +48,13 @@ public:
 
         if (!GetCursorPos(&pt))
         {
-            std::cout << "getCursorPos failed" << std::endl;
+            LogLine(LogLevel::Error) << "getCursorPos failed" << std::endl;
             return false;
         }
         HMONITOR monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
         if (!monitor)
         {
-            std::cout << "MonitorFromPoint failed" << std::endl;
+            LogLine(LogLevel::Error) << "MonitorFromPoint failed" << std::endl;
             return false;
         }
         return initByMonitor(monitor);
@@ -56,7 +66,7 @@ public:
 
         if (!targetMonitor)
         {
-            std::cout << "targetMonitor is null" << std::endl;
+            LogLine(LogLevel::Error) << "targetMonitor is null" << std::endl;
             return false;
         }
 
@@ -71,7 +81,7 @@ public:
 
         if (FAILED(hr))
         {
-            std::cout << "CreateDXGIFactory1 failed: 0x"
+            LogLine(LogLevel::Error) << "CreateDXGIFactory1 failed: 0x"
                       << std::hex << hr << std::dec << std::endl;
             return false;
         }
@@ -90,16 +100,15 @@ public:
 
             if (FAILED(hr))
             {
-                std::cout << "EnumAdapters failed: 0x"
+                LogLine(LogLevel::Error) << "EnumAdapters failed: 0x"
                           << std::hex << hr << std::dec << std::endl;
                 break;
             }
             DXGI_ADAPTER_DESC adapterDesc{};
             tempAdapter->GetDesc(&adapterDesc);
 
-            std::wcout << L"Adapter " << adapterIndex
-                       << L": " << adapterDesc.Description
-                       << std::endl;
+            Log::info("Adapter " + std::to_string(adapterIndex) + ": " +
+                      Log::wideToUtf8(adapterDesc.Description));
 
             // 枚举当前显卡下的显示器
             for (UINT outputIndex = 0;; outputIndex++)
@@ -115,7 +124,7 @@ public:
 
                 if (FAILED(hr))
                 {
-                    std::cout << "EnumOutputs failed: 0x"
+                    LogLine(LogLevel::Error) << "EnumOutputs failed: 0x"
                               << std::hex << hr << std::dec << std::endl;
                     break;
                 }
@@ -129,14 +138,13 @@ public:
                     continue;
                 }
 
-                std::wcout << L"  Output " << outputIndex
-                           << L": " << outputDesc.DeviceName
-                           << std::endl;
+                Log::info("  Output " + std::to_string(outputIndex) + ": " +
+                          Log::wideToUtf8(outputDesc.DeviceName));
 
-                std::cout << "    AttachedToDesktop: "
+                LogLine(LogLevel::Info) << "    AttachedToDesktop: "
                           << outputDesc.AttachedToDesktop << std::endl;
 
-                std::cout << "    Rect: "
+                LogLine(LogLevel::Info) << "    Rect: "
                           << outputDesc.DesktopCoordinates.left << ", "
                           << outputDesc.DesktopCoordinates.top << ", "
                           << outputDesc.DesktopCoordinates.right << ", "
@@ -145,7 +153,7 @@ public:
 
                 if (outputDesc.Monitor == targetMonitor)
                 {
-                    std::cout << "found target monitor" << std::endl;
+                    LogLine(LogLevel::Info) << "found target monitor" << std::endl;
                     adapter = tempAdapter;
                     output = tempOutput;
 
@@ -170,7 +178,7 @@ public:
         SafeRelease(factory);
         if (!found)
         {
-            std::cout << "target monitor not found in DXGI outputs" << std::endl;
+            LogLine(LogLevel::Error) << "target monitor not found in DXGI outputs" << std::endl;
             return false;
         }
 
@@ -180,7 +188,7 @@ public:
 
         if (FAILED(hr))
         {
-            std::cout << "GetDesc failed: 0x"
+            LogLine(LogLevel::Error) << "GetDesc failed: 0x"
                       << std::hex << hr << std::dec << std::endl;
             return false;
         }
@@ -191,11 +199,9 @@ public:
         monitorLeft = selectedDesc.DesktopCoordinates.left;
         monitorTop = selectedDesc.DesktopCoordinates.top;
 
-        std::wcout << L"Selected Output: "
-                   << selectedDesc.DeviceName
-                   << std::endl;
+        Log::info(std::string("Selected Output: ") + Log::wideToUtf8(selectedDesc.DeviceName));
 
-        std::cout << "Selected size: "
+        LogLine(LogLevel::Info) << "Selected size: "
                   << width << " x " << height << std::endl;
 
         //  创建 D3D11 设备
@@ -217,7 +223,7 @@ public:
 
         if (FAILED(hr))
         {
-            std::cout << "D3D11CreateDevice failed: 0x"
+            LogLine(LogLevel::Error) << "D3D11CreateDevice failed: 0x"
                       << std::hex << hr << std::dec << std::endl;
             return false;
         }
@@ -230,7 +236,7 @@ public:
 
         if (FAILED(hr))
         {
-            std::cout << "QueryInterface IDXGIOutput1 failed: 0x"
+            LogLine(LogLevel::Error) << "QueryInterface IDXGIOutput1 failed: 0x"
                       << std::hex << hr << std::dec << std::endl;
             return false;
         }
@@ -244,12 +250,12 @@ public:
 
         if (FAILED(hr))
         {
-            std::cout << "DuplicateOutput failed: 0x"
+            LogLine(LogLevel::Error) << "DuplicateOutput failed: 0x"
                       << std::hex << hr << std::dec << std::endl;
             return false;
         }
 
-        std::cout << "DXGI init by monitor success" << std::endl;
+        LogLine(LogLevel::Info) << "DXGI init by monitor success" << std::endl;
 
         return true;
     }
@@ -260,17 +266,18 @@ public:
     // pixels：输出参数，用来保存屏幕像素数据
     //
     // 返回：
-    // true  ：成功抓到一帧
-    // false ：抓取失败 / 超时 / 出错
-    bool captureFrame(std::vector<unsigned char> &pixels)
+    // Frame   ：成功抓到一帧
+    // Timeout ：这一小段时间桌面没有新画面
+    // Error   ：复制对象失效或设备调用失败
+    CaptureStatus captureFrame(std::vector<unsigned char> &pixels)
     {
         pixels.clear();
 
         // 判断DXGI复制对象是否有效
         if (!duplication)
         {
-            std::cout << "duplication is null" << std::endl;
-            return false;
+            LogLine(LogLevel::Error) << "duplication is null" << std::endl;
+            return CaptureStatus::Error;
         }
         HRESULT hr = S_OK;
 
@@ -290,24 +297,24 @@ public:
             &frameInfo,
             &desktopResource);
 
-        // 超时不一定是严重错误
+        // 超时不一定是严重错误。桌面没变化时这里会等到 AcquireNextFrame 的 1000ms。
         if (hr == DXGI_ERROR_WAIT_TIMEOUT)
         {
-            return false;
+            return CaptureStatus::Timeout;
         }
 
         if (FAILED(hr))
         {
-            std::cout << "AcquireNextFrame failed: 0x"
+            LogLine(LogLevel::Error) << "AcquireNextFrame failed: 0x"
                       << std::hex << hr << std::dec << std::endl;
-            return false;
+            return CaptureStatus::Error;
         }
 
         updatePointerInfo(frameInfo);
 
-        std::cout
+        LogLine(LogLevel::Debug)
             << "AccumulatedFrames: " << frameInfo.AccumulatedFrames << std::endl;
-        std::cout << "LastPresentTime: " << frameInfo.LastPresentTime.QuadPart << std::endl;
+        LogLine(LogLevel::Debug) << "LastPresentTime: " << frameInfo.LastPresentTime.QuadPart << std::endl;
 
         // 保存桌面纹理
         ID3D11Texture2D *desktopTexture = nullptr;
@@ -321,11 +328,11 @@ public:
 
         if (FAILED(hr))
         {
-            std::cout << "QueryInterface ID3D11Texture2D failed: 0x"
+            LogLine(LogLevel::Error) << "QueryInterface ID3D11Texture2D failed: 0x"
                       << std::hex << hr << std::dec << std::endl;
 
             duplication->ReleaseFrame();
-            return false;
+            return CaptureStatus::Error;
         }
 
         bool ok = copyTextureToPixels(desktopTexture, pixels);
@@ -334,24 +341,19 @@ public:
 
         duplication->ReleaseFrame();
 
-        return ok;
+        // Desktop Duplication 的纹理里没有光标。形状已经在 updatePointerInfo 里更新，
+        // 这里画进即将编码送出的 BGRA。
+        if (ok)
+        {
+            drawPointerShapeOnPixels(pixels);
+        }
+
+        return ok ? CaptureStatus::Frame : CaptureStatus::Error;
     }
 
     bool isBlackFrame(const std::vector<unsigned char> &pixels)
     {
-        if (pixels.empty())
-        {
-            return true;
-        }
-        long long sum = 0;
-
-        for (size_t i = 0; i + 3 < pixels.size(); i += 4)
-        {
-            sum += pixels[i];     // B
-            sum += pixels[i + 1]; // G
-            sum += pixels[i + 2]; // R
-        }
-        return sum < 1000;
+        return frameIsBlack(pixels);
     }
 
     // 创建 CPU 可读的 staging texture
@@ -399,7 +401,7 @@ public:
 
         if (FAILED(hr))
         {
-            std::cout << "Create staging texture failed: 0x"
+            LogLine(LogLevel::Error) << "Create staging texture failed: 0x"
                       << std::hex << hr << std::dec
                       << std::endl;
             return false;
@@ -418,7 +420,7 @@ public:
     {
         if (desktopTexture == nullptr)
         {
-            std::cout << "desltopTexture is null" << std::endl;
+            LogLine(LogLevel::Error) << "desltopTexture is null" << std::endl;
             return false;
         }
 
@@ -428,9 +430,9 @@ public:
         width = static_cast<int>(desc.Width);
         height = static_cast<int>(desc.Height);
 
-        std::cout << "Texture Width: " << width << std::endl;
-        std::cout << "Texture Height: " << height << std::endl;
-        std::cout << "Texture Format: " << desc.Format << std::endl;
+        LogLine(LogLevel::Debug) << "Texture Width: " << width << std::endl;
+        LogLine(LogLevel::Debug) << "Texture Height: " << height << std::endl;
+        LogLine(LogLevel::Debug) << "Texture Format: " << desc.Format << std::endl;
 
         pixels.clear();
 
@@ -458,7 +460,7 @@ public:
 
         if (FAILED(hr))
         {
-            std::cout << "MAP failed: 0x"
+            LogLine(LogLevel::Error) << "MAP failed: 0x"
                       << std::hex << hr << std::dec << std::endl;
 
             SafeRelease(stagingTexture);
@@ -489,6 +491,70 @@ public:
 
         SafeRelease(stagingTexture);
 
+        return true;
+    }
+
+    // 单色光标：AND 掩码在前，XOR 掩码在后，各占 Height 行。
+    // 0/0 黑，0/1 白，1/0 透明，1/1 反色。
+    bool drawMonochromePointer(
+        std::vector<unsigned char> &pixels,
+        int drawX,
+        int drawY,
+        int cursorWidth,
+        int cursorHeight,
+        int cursorPitch)
+    {
+        const std::size_t needed =
+            static_cast<std::size_t>(cursorPitch) * static_cast<std::size_t>(cursorHeight) * 2;
+        if (pointerShapeBuffer.size() < needed)
+        {
+            return true;
+        }
+
+        const unsigned char *buffer = pointerShapeBuffer.data();
+        for (int row = 0; row < cursorHeight; ++row)
+        {
+            const int dstY = drawY + row;
+            unsigned char bit = 0x80;
+            for (int col = 0; col < cursorWidth; ++col)
+            {
+                const std::size_t andIndex =
+                    static_cast<std::size_t>(row) * static_cast<std::size_t>(cursorPitch) + static_cast<std::size_t>(col / 8);
+                const std::size_t xorIndex =
+                    static_cast<std::size_t>(row + cursorHeight) * static_cast<std::size_t>(cursorPitch) + static_cast<std::size_t>(col / 8);
+                const bool andBit = (buffer[andIndex] & bit) != 0;
+                const bool xorBit = (buffer[xorIndex] & bit) != 0;
+
+                if (dstY >= 0 && dstY < height && (drawX + col) >= 0 && (drawX + col) < width && !(andBit && !xorBit))
+                {
+                    unsigned char *dst = pixels.data() + (static_cast<std::size_t>(dstY) * static_cast<std::size_t>(width) + static_cast<std::size_t>(drawX + col)) * 4;
+                    if (!andBit && !xorBit)
+                    {
+                        dst[0] = dst[1] = dst[2] = 0;
+                    }
+                    else if (!andBit && xorBit)
+                    {
+                        dst[0] = dst[1] = dst[2] = 255;
+                    }
+                    else
+                    {
+                        dst[0] = static_cast<unsigned char>(255 - dst[0]);
+                        dst[1] = static_cast<unsigned char>(255 - dst[1]);
+                        dst[2] = static_cast<unsigned char>(255 - dst[2]);
+                    }
+                    dst[3] = 255;
+                }
+
+                if (bit == 0x01)
+                {
+                    bit = 0x80;
+                }
+                else
+                {
+                    bit = static_cast<unsigned char>(bit >> 1);
+                }
+            }
+        }
         return true;
     }
 
@@ -548,11 +614,16 @@ public:
             return true;
         }
 
-        // 目前先支持彩色鼠标
+        // 系统箭头经常是单色光标：上半是 AND 掩码，下半是 XOR 掩码，高度字段只算一份。
+        if (pointerShapeInfo.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME)
+        {
+            return drawMonochromePointer(pixels, drawX, drawY, cursorWidth, cursorHeight, cursorPitch);
+        }
+
         if (pointerShapeInfo.Type != DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR &&
             pointerShapeInfo.Type != DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR)
         {
-            std::cout << "unsupported pointer shape type: "
+            LogLine(LogLevel::Info) << "unsupported pointer shape type: "
                       << pointerShapeInfo.Type << std::endl;
             return true;
         }
@@ -630,79 +701,11 @@ public:
         const std::vector<unsigned char> &pixels,
         std::vector<char> &bmpData)
     {
-        bmpData.clear();
-
-        if (pixels.empty())
+        if (!buildBgraBmp(width, height, pixels.data(), pixels.size(), bmpData))
         {
-            std::cout << "pixels is null" << std::endl;
+            LogLine(LogLevel::Error) << "buildBmpData failed" << std::endl;
             return false;
         }
-
-        // 一个像素4字节 B G R A
-        const int bytesPerPixel = 4;
-
-        const int imageSize = width * height * bytesPerPixel;
-
-        if (pixels.size() < static_cast<size_t>(imageSize))
-        {
-            std::cout << "pixels size invalid" << std::endl;
-            return false;
-        }
-
-        // BMP文件头
-        BITMAPFILEHEADER fileHeader{};
-
-        // BMP 信息头
-        BITMAPINFOHEADER infoHeader{};
-
-        // BMP 标识
-        fileHeader.bfType = 0x4D42;
-
-        // 像素位置起点
-        // BMP文件结构：
-        //[BITMAPFILEHEADER][BITMAPINFOHEADER][像素数据]
-        fileHeader.bfOffBits = sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER);
-
-        // 整个文件大小
-        fileHeader.bfSize = fileHeader.bfOffBits + imageSize;
-
-        // 信息头大小
-        infoHeader.biSize = sizeof(BITMAPINFOHEADER);
-
-        // 图片宽度
-        infoHeader.biWidth = width;
-
-        // 图片高度
-        // 负数表示从上到下存储
-        infoHeader.biHeight = -height;
-
-        infoHeader.biPlanes = 1;
-
-        // 每个像素32位
-        infoHeader.biBitCount = 32;
-
-        // 暂时不压缩
-        infoHeader.biCompression = BI_RGB;
-
-        infoHeader.biSizeImage = imageSize;
-
-        bmpData.resize(fileHeader.bfSize);
-
-        char *dst = bmpData.data();
-
-        std::memcpy(dst, &fileHeader, sizeof(fileHeader));
-        dst += sizeof(fileHeader);
-
-        std::memcpy(dst, &infoHeader, sizeof(infoHeader));
-        dst += sizeof(infoHeader);
-
-        std::memcpy(dst, pixels.data(), imageSize);
-        unsigned char *bmpPixels = reinterpret_cast<unsigned char *>(dst);
-        for (int i = 3; i < imageSize; i += bytesPerPixel)
-        {
-            bmpPixels[i] = 0xFF;
-        }
-
         return true;
     }
 
@@ -730,13 +733,14 @@ public:
             &requiredSize,
             &pointerShapeInfo);
 
-        // if 缓冲区不足
+        // 缓冲区不足时用 requiredSize 再读一次。
+        // 不能在这里再声明一个 hr，否则外面的 hr 会一直停在 MORE_DATA。
         if (hr == DXGI_ERROR_MORE_DATA)
         {
             pointerShapeBuffer.resize(requiredSize);
 
-            HRESULT hr = duplication->GetFramePointerShape(
-                frameInfo.PointerShapeBufferSize,
+            hr = duplication->GetFramePointerShape(
+                static_cast<UINT>(pointerShapeBuffer.size()),
                 pointerShapeBuffer.data(),
                 &requiredSize,
                 &pointerShapeInfo);
@@ -744,12 +748,12 @@ public:
 
         if (FAILED(hr))
         {
-            std::cout << "GetFramePointerShape failed: 0x"
+            LogLine(LogLevel::Error) << "GetFramePointerShape failed: 0x"
                       << std::hex << hr << std::dec << std::endl;
             return false;
         }
 
-        std::cout << "Pointer shape updated: "
+        LogLine(LogLevel::Info) << "Pointer shape updated: "
                   << "type=" << pointerShapeInfo.Type
                   << ", width=" << pointerShapeInfo.Width
                   << ", height=" << pointerShapeInfo.Height
@@ -769,6 +773,16 @@ public:
         return height;
     }
 
+    int getOriginX() const
+    {
+        return monitorLeft;
+    }
+
+    int getOriginY() const
+    {
+        return monitorTop;
+    }
+
     void cleanup()
     {
 
@@ -780,6 +794,13 @@ public:
         pointerPosition = {};
         pointerShapeInfo = {};
         pointerShapeBuffer.clear();
+
+        duplication.Reset();
+        output1.Reset();
+        output.Reset();
+        adapter.Reset();
+        context.Reset();
+        device.Reset();
     }
 
 private:
@@ -794,7 +815,7 @@ private:
     int monitorTop = 0;
 
     // 是否绘制鼠标
-    bool pointerVisible;
+    bool pointerVisible = false;
 
     POINT pointerPosition{};
 

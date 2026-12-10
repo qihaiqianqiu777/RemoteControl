@@ -1,6 +1,6 @@
-cmake_minimum_required(VERSION 3.10.0)
+cmake_minimum_required(VERSION 3.16)
 
-project(RemoteControl VERSION 0.1.0 LANGUAGES C CXX)
+project(RemoteControl VERSION 0.1.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -11,12 +11,80 @@ else()
     add_compile_options(-finput-charset=UTF-8 -fexec-charset=UTF-8)
 endif()
 
+# 协议、握手和 BMP 这些不依赖 Windows / Qt / FFmpeg，Linux 上也能跑。
+add_executable(protocol_tests
+    tests/protocol_test.cpp
+)
+
+target_include_directories(protocol_tests
+    PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/common
+)
+
+if (MSVC)
+    target_compile_definitions(protocol_tests PRIVATE _CRT_SECURE_NO_WARNINGS)
+endif()
+
+enable_testing()
+add_test(NAME protocol_tests COMMAND protocol_tests)
+
+find_package(Threads REQUIRED)
+
+if (WIN32)
+    set(REMOTE_SOCKET_LIBS ws2_32)
+    set(REMOTE_CAPTURE_LIBS d3d11 dxgi)
+else()
+    find_package(X11 REQUIRED COMPONENTS Xext Xrandr Xfixes Xtst)
+    set(REMOTE_SOCKET_LIBS)
+    set(REMOTE_CAPTURE_LIBS X11::X11 X11::Xext X11::Xrandr X11::Xfixes X11::Xtst)
+endif()
+
 find_package(Qt6 REQUIRED COMPONENTS Widgets)
-find_package(FFMPEG REQUIRED)
+
+# Windows 上 vcpkg 的 FindFFMPEG 会填 FFMPEG_LIBRARIES。
+# Linux 发行版没有这个模块，改用 pkg-config 的 libavcodec/libavutil/libswscale。
+set(REMOTE_USE_PKGCONFIG_FFMPEG OFF)
+find_package(FFMPEG QUIET)
+if (NOT FFMPEG_LIBRARIES AND DEFINED FFmpeg_LIBRARIES)
+    set(FFMPEG_LIBRARIES ${FFmpeg_LIBRARIES})
+endif()
+if (NOT FFMPEG_INCLUDE_DIRS AND DEFINED FFmpeg_INCLUDE_DIRS)
+    set(FFMPEG_INCLUDE_DIRS ${FFmpeg_INCLUDE_DIRS})
+endif()
+if (NOT FFMPEG_LIBRARY_DIRS AND DEFINED FFmpeg_LIBRARY_DIRS)
+    set(FFMPEG_LIBRARY_DIRS ${FFmpeg_LIBRARY_DIRS})
+endif()
+if (NOT FFMPEG_LIBRARIES)
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavcodec libavutil libswscale)
+    set(REMOTE_USE_PKGCONFIG_FFMPEG ON)
+endif()
 
 qt_standard_project_setup()
 
-set(VCPKG_INSTALLED_DIR "C:/dev/vcpkg/installed/x64-windows")
+function(remote_link_ffmpeg target_name)
+    if (REMOTE_USE_PKGCONFIG_FFMPEG)
+        target_link_libraries(${target_name}
+            PRIVATE
+            PkgConfig::FFMPEG
+        )
+    else()
+        target_include_directories(${target_name}
+            PRIVATE
+            ${FFMPEG_INCLUDE_DIRS}
+        )
+        if (FFMPEG_LIBRARY_DIRS)
+            target_link_directories(${target_name}
+                PRIVATE
+                ${FFMPEG_LIBRARY_DIRS}
+            )
+        endif()
+        target_link_libraries(${target_name}
+            PRIVATE
+            ${FFMPEG_LIBRARIES}
+        )
+    endif()
+endfunction()
 
 # ==============================
 # 服务端
@@ -29,25 +97,17 @@ add_executable(RemoteServer
 target_include_directories(RemoteServer
     PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/common
-    ${VCPKG_INSTALLED_DIR}/include
-)
-
-target_link_directories(RemoteServer
-    PRIVATE
-    $<$<CONFIG:Debug>:${VCPKG_INSTALLED_DIR}/debug/lib>
-    $<$<NOT:$<CONFIG:Debug>>:${VCPKG_INSTALLED_DIR}/lib>
+    ${CMAKE_CURRENT_SOURCE_DIR}/server
 )
 
 target_link_libraries(RemoteServer
     PRIVATE
-    ws2_32
-    d3d11
-    dxgi
-
-    avcodec
-    avutil
-    swscale
+    Threads::Threads
+    ${REMOTE_SOCKET_LIBS}
+    ${REMOTE_CAPTURE_LIBS}
 )
+
+remote_link_ffmpeg(RemoteServer)
 
 # ==============================
 # Qt 客户端
@@ -63,21 +123,51 @@ qt_add_executable(RemoteQtClient
 target_include_directories(RemoteQtClient
     PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/common
-    ${VCPKG_INSTALLED_DIR}/include
-)
-
-target_link_directories(RemoteQtClient
-    PRIVATE
-    $<$<CONFIG:Debug>:${VCPKG_INSTALLED_DIR}/debug/lib>
-    $<$<NOT:$<CONFIG:Debug>>:${VCPKG_INSTALLED_DIR}/lib>
 )
 
 target_link_libraries(RemoteQtClient
     PRIVATE
     Qt6::Widgets
-    ws2_32
+    Threads::Threads
+    ${REMOTE_SOCKET_LIBS}
+)
 
-    avcodec
-    avutil
-    swscale
+remote_link_ffmpeg(RemoteQtClient)
+
+# ==============================
+# 采集探针，不参与正常远程桌面流程。Linux 上会多链 XTest，探针本身不注入输入。
+# ==============================
+
+add_executable(CaptureProbe
+    tools/capture_text.cpp
+)
+
+target_include_directories(CaptureProbe
+    PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/common
+    ${CMAKE_CURRENT_SOURCE_DIR}/server
+)
+
+target_link_libraries(CaptureProbe
+    PRIVATE
+    ${REMOTE_CAPTURE_LIBS}
+)
+
+# ==============================
+# 中继。双方都能连到这台机器时，用它代替直连。
+# ==============================
+
+add_executable(RemoteRelay
+    relay/relay_main.cpp
+)
+
+target_include_directories(RemoteRelay
+    PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/common
+)
+
+target_link_libraries(RemoteRelay
+    PRIVATE
+    Threads::Threads
+    ${REMOTE_SOCKET_LIBS}
 )
