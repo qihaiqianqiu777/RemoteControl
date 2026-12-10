@@ -17,9 +17,9 @@
 * 桌面采集，鼠标在哪块屏就抓哪块屏。Windows 用 DXGI Desktop Duplication，Linux 用 X11 RandR + MIT-SHM
 * BGRA 画面编成 H.264
 * 低延迟编码参数：`ultrafast`、`zerolatency`、`baseline`、不用 B 帧
-* Qt 客户端解码并显示，右上角有连接状态、帧率、分辨率和大小
+* Qt 客户端解码并显示，右上角有连接状态、帧率、分辨率和这一帧的 H.264 大小
 * 客户端断线后按指数退避重连
-* 服务端一个客户端断开后回到监听，进程不退出
+* 直连时 accept 一直开着。一个观看端断开只关掉那一路，别的观看端和进程都还在
 * 收发超时，避免对端连上以后一直不发数据把线程卡住
 * `config.ini` 和命令行配置地址、端口、密钥、帧率、码率
 * 把鼠标指针画进送出的画面。Windows 用 DXGI pointer shape，Linux 用 XFixes
@@ -61,6 +61,9 @@ RemoteControl
 │   ├── protocol.hpp           # 帧格式。magic 只是帧同步，不是密码
 │   ├── auth.hpp               # SHA-256 / HMAC，给启动握手用
 │   ├── auth_session.hpp       # 服务端发 nonce，客户端回 HMAC
+│   ├── chacha20.hpp           # 握手之后的 ChaCha20
+│   ├── stream_crypto.hpp      # 包体密封：计数器、密文、HMAC
+│   ├── remote_keys.hpp        # 和 Qt::Key 对齐的键值，服务端不链接 Qt
 │   ├── socket_utils.hpp       # TCP 连接、收发、超时
 │   ├── read_exact.hpp         # 循环读满指定字节
 │   ├── config.hpp             # config.ini 和命令行
@@ -75,7 +78,9 @@ RemoteControl
 │   ├── screen_capture.hpp     # 按系统选择采集实现
 │   ├── capture_types.hpp      # 采集结果和黑帧判断
 │   ├── dxgi_capture.hpp       # Windows DXGI 采集
-│   └── x11_capture.hpp        # Linux X11 采集
+│   ├── x11_capture.hpp        # Linux X11 采集
+│   ├── input_inject.hpp       # 把观看端的键鼠注入本机
+│   └── bgra_scale.hpp         # 编码前按 max_width 缩小 BGRA
 │
 ├── qt_client
 │   ├── client_main.cpp
@@ -90,7 +95,7 @@ RemoteControl
 │   └── capture_text.cpp       # 实验探针 CaptureProbe，只存一张 bmp，不参与传输
 │
 ├── tests
-│   └── protocol_test.cpp      # 协议、HMAC、粘包、BMP。不依赖 Qt / FFmpeg
+│   └── protocol_test.cpp      # 协议、HMAC、ChaCha20、粘包、BMP。不依赖 Qt / FFmpeg
 │
 ├── config.example.ini
 ├── CMakeLists.txt
@@ -99,7 +104,7 @@ RemoteControl
 
 `client/client.cpp` 是旧的控制台客户端，不在构建里，而且 IP 也写死了，已经删掉。
 
-`server/Input_control.hpp` 以前不在 CMake 里。函数体是空的，引用的 `CMD_SCREEN` / `CMD_MOUSE` / `CMD_KEYBOARD` 在协议枚举里不存在，包含路径也是反斜杠。远程输入没有实现，这个空壳也删掉了，避免看起来像已经支持控制。
+`server/Input_control.hpp` 是更早的空壳，函数体是空的，还引用了不存在的 `CMD_SCREEN` / `CMD_MOUSE` / `CMD_KEYBOARD`，所以删掉了。现在的键鼠在 `server/input_inject.hpp`：观看端发 `CMD_MOUSE_*` 和 `CMD_KEY`，服务端注入本机。
 
 ---
 
@@ -130,8 +135,15 @@ enum Cmd
     CMD_AUTH_OK        = 102,
     CMD_AUTH_FAIL      = 103,
     CMD_HEARTBEAT      = 110,
+    CMD_STREAM_INFO    = 120, // 采集宽高和编码宽高，各一个 int32
+    CMD_SET_BITRATE    = 130, // 观看端请求新码率，int32。Qt 界面没有按钮，服务端认这个包
+    CMD_RELAY_HELLO    = 140, // 角色字节加房间名。中继吃掉这一包，后面的字节原样转发
     CMD_SCREEN_FRAME   = 200, // 早期 BMP，主路径不再发
     CMD_VIDEO_PACKET   = 210, // VideoPacketMeta + Annex B
+    CMD_MOUSE_MOVE     = 300, // 两个 int32：采集画面里的 x、y
+    CMD_MOUSE_BUTTON   = 301, // 两个 int32：按键 1 左 2 中 3 右，以及按下 1 或松开 0
+    CMD_MOUSE_WHEEL    = 302, // 一个 int32，Qt 的 angleDelta().y()
+    CMD_KEY            = 303, // 两个 int32：Qt 键值，以及按下 1 或松开 0
     CMD_DISCONNECT     = 600
 };
 ```
@@ -181,19 +193,18 @@ struct VideoPacketMeta
     ↓
 没有至少 8 字符的密钥就退出
     ↓
-监听 0.0.0.0:端口
+直连：监听 0.0.0.0:端口并 accept
+中继：连到 --relay，发出 CMD_RELAY_HELLO
     ↓
-accept
-    ↓
-握手失败就关掉这个连接，继续 accept
+握手失败就关掉这一路
     ↓
 按鼠标所在屏幕初始化采集（Windows DXGI / Linux X11）
     ↓
-初始化编码器，第一帧强制 IDR
+按 max_width 决定编码尺寸，初始化编码器，第一帧强制 IDR
     ↓
-采集、编码、发送
+采集、编码，同一路码流发给当前所有观看端
     ↓
-发送失败或对端断开：关掉客户端，回到 accept
+某一路发送失败或对端断开：只关掉那一路
 ```
 
 ### 客户端
@@ -221,6 +232,8 @@ accept
 ```txt
 Windows 10 / Windows 11
 ```
+
+SendInput、DXGI 和 Winsock 都还在代码里。最近这些改动没有在 Windows 上重新编译过。
 
 ### Visual Studio
 
@@ -280,6 +293,19 @@ copy config.example.ini config.ini
 ```
 
 把两边的 `secret=` 改成同一个、至少 8 个字符的字符串。`config.ini` 已在 `.gitignore` 里。
+
+`config.example.ini` 里还有这些键，命令行同名参数会盖过文件：
+
+| 键 | 作用 |
+| --- | --- |
+| `host` / `port` | 直连时客户端要连的地址，默认 `127.0.0.1:9999`。服务端直连时用 `port` 监听 |
+| `secret` | 共享密钥，至少 8 个字符 |
+| `fps` / `bitrate` | 编码帧率和码率上限 |
+| `max_width` | `0` 表示按采集分辨率编码。大于屏幕宽度时无效；更小则先缩小到不超过这个宽度 |
+| `relay` | `主机:端口`。填了就不再直连，双方都连这台中继 |
+| `room` | 和 `relay` 一起用。一个房间同时只配对一个主机和一个观看端 |
+| `recv_timeout_ms` | 收包超时，3000 到 120000，默认 5000 |
+| `log_level` / `log_file` | 日志级别和文件 |
 
 Qt Creator 或命令行都要带上 vcpkg toolchain，并把 Qt 放进 `CMAKE_PREFIX_PATH`。下面的路径换成你机器上的：
 
@@ -421,7 +447,9 @@ H.264 packet
 
 ### 4. DXGI 纹理本身没有鼠标
 
-DXGI Desktop Duplication 抓到的桌面纹理默认不含鼠标指针。`captureFrame` 在拷出 BGRA 之后调用 `drawPointerShapeOnPixels`，把 `GetFramePointerShape` 的彩色或单色光标画进去。Linux 上 `XShmGetImage` 同样不含光标，采集后用 XFixes 的预乘 ARGB 光标画进同一块缓冲。观看端不需要再画一次。这只是把指针合成进画面，不能远程移动鼠标。
+DXGI Desktop Duplication 抓到的桌面纹理默认不含鼠标指针。`captureFrame` 在拷出 BGRA 之后调用 `drawPointerShapeOnPixels`，把 `GetFramePointerShape` 的彩色或单色光标画进去。Linux 上 `XShmGetImage` 同样不含光标，采集后用 XFixes 的预乘 ARGB 光标画进同一块缓冲。观看端不需要再画一次指针。
+
+远程移动鼠标是另一条路：观看端在画面上点击或移动，发出 `CMD_MOUSE_*`，服务端用 SendInput 或 XTest 注入本机。合成进画面只是为了让对方看见指针。
 
 ---
 

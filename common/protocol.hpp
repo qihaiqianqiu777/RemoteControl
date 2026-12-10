@@ -11,7 +11,7 @@
 // 握手之后的包体用会话密钥加密，见 stream_crypto.hpp。
 //
 // 字节序沿用最初的实现：按本机小端把结构体原样拷进 TCP。
-// 服务端和客户端都是 Windows x64，测试也在小端上跑。
+// Windows 和 Linux 的 x64 都是小端，协议测试也在小端上跑。
 
 #pragma pack(push, 1)
 struct PacketHeader
