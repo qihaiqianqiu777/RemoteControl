@@ -17,10 +17,10 @@
 * 桌面采集，鼠标在哪块屏就抓哪块屏。Windows 用 DXGI Desktop Duplication，Linux 用 X11 RandR + MIT-SHM
 * BGRA 画面编成 H.264
 * 低延迟编码参数：`ultrafast`、`zerolatency`、`baseline`、不用 B 帧
-* Qt 客户端解码并显示，右上角有连接状态、帧率、分辨率和这一帧的 H.264 大小
+* Qt 客户端有连接页和会话窗口。连接页可以填直连地址或中继房间、共享密钥，以及可选的 TLS。会话上方有工具栏：适应窗口、原始大小、统计、全屏、断开。右上角统计里有状态、帧率、分辨率和这一帧的 H.264 大小。命令行或 config.ini 里已经有密钥时，打开窗口会直接连接
 * 客户端断线后按指数退避重连
 * 直连时 accept 一直开着。一个观看端断开只关掉那一路，别的观看端和进程都还在
-* 收发超时，避免对端连上以后一直不发数据把线程卡住
+* 收发超时。客户端一段时间收不到画面或心跳会重连。观看端没有键鼠输入时，服务端不会把这当成断线
 * `config.ini` 和命令行配置地址、端口、密钥、帧率、码率
 * 把鼠标指针画进送出的画面。Windows 用 DXGI pointer shape，Linux 用 XFixes
 * 观看端用鼠标和键盘操作被控端。Windows 用 SendInput，Linux 用 XTest。在画面上点击、移动会映射到采集分辨率
@@ -88,8 +88,7 @@ RemoteControl
 ├── qt_client
 │   ├── client_main.cpp
 │   ├── remote_viewer.h
-│   ├── remote_viewer.cpp
-│   └── qt_client.ui
+│   └── remote_viewer.cpp      # 连接页、会话工具栏和画面
 │
 ├── relay
 │   └── relay_main.cpp         # RemoteRelay。一个主机，多路观看端，每路单独转发
@@ -187,7 +186,7 @@ struct VideoPacketMeta
 
 观看端把鼠标和键盘打成 `CMD_MOUSE_*` / `CMD_KEY`。坐标是采集画面里的像素，服务端再加上屏幕原点后注入本机。
 
-画面静止时服务端发心跳，避免客户端的接收超时把正常的静止桌面当成断线。
+画面静止时服务端发心跳，避免客户端的接收超时把正常的静止桌面当成断线。观看端不操作时没有键鼠包，服务端的收包超时只用来醒来检查连接，不会主动关掉这一路。
 
 ---
 
@@ -217,17 +216,17 @@ struct VideoPacketMeta
 ### 客户端
 
 ```txt
-显示窗口，状态为“连接中”
+打开窗口。没有密钥时停在连接页，填地址和密钥后按“连接”
+命令行或 config.ini 里已经有密钥时，跳过这一步直接连接
     ↓
-连接并完成握手
+会话页显示“连接中”，完成握手后去掉遮罩
     ↓
-失败则指数退避重连，窗口上显示“连接失败”或“认证失败”
+失败则指数退避重连，遮罩上显示“连接失败”或“认证失败”
+按“断开”回到连接页，不再重连
     ↓
 收到视频包后按 pts 做最多一帧的平滑
     ↓
 解码线程不碰控件，用 QueuedConnection 回到主线程显示
-    ↓
-断线后自动重连
 ```
 
 ---
@@ -363,9 +362,23 @@ cmake --build build --config Debug --target protocol_tests
 .\build\Debug\RemoteQtClient.exe --host 127.0.0.1 --port 9999 --secret your-shared-secret
 ```
 
-另一台机器把 `--host` 换成服务端的 IP。窗口会一直留着，并显示“连接中 / 已连接 / 已断开 / 认证失败”。
+另一台机器把 `--host` 换成服务端的 IP。也可以不带参数打开窗口，在连接页填写主机、端口和密钥再按“连接”。中继模式在同一页选“经中继”。
 
-也可以把这些项写进 `config.ini`，然后直接运行 exe。
+带了密钥就会直接进入会话页，并显示“连接中 / 已连接 / 已断开 / 认证失败”。断线仍会自动重连，按“断开”才回到连接页。
+
+会话工具栏：
+
+| 按钮 | 快捷键 | 作用 |
+| --- | --- | --- |
+| 适应窗口 | Ctrl+0 | 画面按比例铺进窗口 |
+| 原始大小 | Ctrl+1 | 按采集分辨率 1:1 显示，不够放就出现滚动条 |
+| 统计 | Ctrl+Shift+S | 显示或隐藏右上角的帧率、H.264 大小和分辨率 |
+| 全屏 | F11，Esc 退出 | 铺满屏幕，工具栏还在 |
+| 断开 | Ctrl+Shift+D | 停止重连并回到连接页 |
+
+这些快捷键只在会话页生效，避免在连接页输入时被吃掉。画面上的鼠标和键盘仍发给被控端；F11、Esc（仅全屏时）和上表里的组合键留给本机。
+
+也可以把这些项写进 `config.ini`，然后直接运行 exe。没有密钥时不会再直接退出。
 
 只想抓一张本地截图、不传输时，运行 `CaptureProbe`。它会在当前目录写 `capture.bmp`，这个文件不应该提交。
 
@@ -377,10 +390,11 @@ cmake --build build --config Debug --target protocol_tests
 ./build/RemoteServer --secret your-shared-secret
 ```
 
-再开客户端：
+再开客户端。带密钥会直接连接；不带密钥则停在连接页：
 
 ```bash
 ./build/RemoteQtClient --host 127.0.0.1 --port 9999 --secret your-shared-secret
+./build/RemoteQtClient
 ```
 
 另一台机器把 `--host` 换成服务端的 IP，并且那台机器自己要有 X11 才能显示窗口。服务端机器必须有 X11，否则没有画面可抓。

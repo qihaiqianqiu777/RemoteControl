@@ -1,14 +1,32 @@
 #include "remote_viewer.h"
-#include "ui_qt_client.h"
 
 #include "auth_session.hpp"
 #include "log.hpp"
 
+#ifdef REMOTE_HAS_OPENSSL
+#include "tls_io.hpp"
+#endif
+
+#include <QCheckBox>
+#include <QFileDialog>
+#include <QFrame>
+#include <QHBoxLayout>
+#include <QLabel>
+#include <QLineEdit>
 #include <QMetaObject>
+#include <QPixmap>
+#include <QPushButton>
+#include <QRadioButton>
+#include <QScrollArea>
+#include <QShortcut>
+#include <QSpinBox>
+#include <QStackedWidget>
+#include <QVBoxLayout>
 
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <utility>
 #include <vector>
 
@@ -30,10 +48,7 @@ QImage takeFrameImage(DecodedFrame &frame)
     }
 
     // QImage 这里可以只包一层外部指针，不复制像素。
-    // 以前必须 image.copy()：像素躺在马上销毁的 QByteArray 里，
-    // QPixmap 不能去引用那块已经释放的内存。
-    // 现在把 vector 的所有权交给 QImage 的 cleanup。
-    // 隐式共享跨线程传一次壳，不再为了保活整帧 memcpy。
+    // 把 vector 的所有权交给 QImage 的 cleanup。
     // QPixmap::fromImage 仍会复制一份，那是 QLabel 显示要的。
     auto *owned = new std::vector<unsigned char>(std::move(frame.bgraPixels));
     return QImage(
@@ -49,34 +64,32 @@ QImage takeFrameImage(DecodedFrame &frame)
         owned);
 }
 
+QLabel *fieldLabel(const QString &text)
+{
+    auto *label = new QLabel(text);
+    label->setObjectName("fieldLabel");
+    return label;
+}
+
+QShortcut *sessionShortcut(QWidget *parent, const QKeySequence &keys, const std::function<void()> &fn)
+{
+    auto *shortcut = new QShortcut(keys, parent);
+    shortcut->setContext(Qt::WidgetWithChildrenShortcut);
+    shortcut->setEnabled(false);
+    QObject::connect(shortcut, &QShortcut::activated, parent, fn);
+    return shortcut;
+}
+
 } // namespace
 
 RemoteViewer::RemoteViewer(const AppConfig &config, QWidget *parent)
-    : QWidget(parent), ui(new Ui::RemoteViewer), config(config)
+    : QWidget(parent), config(config)
 {
-    ui->setupUi(this);
-
-    setWindowTitle("Remote Desktop Qt Viewer");
-    resize(960, 540);
-
-    ui->imageLabel->setAlignment(Qt::AlignCenter);
-    ui->imageLabel->setStyleSheet("background-color: black;");
-    ui->imageLabel->setGeometry(0, 0, width(), height());
-
-    ui->infoLabel->setStyleSheet(
-        "QLabel {"
-        "background-color: rgba(0, 0, 0, 160);"
-        "color: white;"
-        "font-size: 14px;"
-        "padding: 8px;"
-        "border-radius: 6px;"
-        "}");
-    ui->infoLabel->resize(260, 130);
-    ui->infoLabel->move(width() - ui->infoLabel->width() - 12, 12);
-    ui->infoLabel->raise();
-
+    buildUi();
+    setWindowTitle("RemoteControl");
+    resize(1080, 680);
+    setMinimumSize(760, 520);
     fpsTimer.start();
-    setMouseTracking(true);
     setFocusPolicy(Qt::StrongFocus);
     updateInfoLabel();
 
@@ -88,30 +101,632 @@ RemoteViewer::RemoteViewer(const AppConfig &config, QWidget *parent)
 
 RemoteViewer::~RemoteViewer()
 {
-    running = false;
-    closeCurrentSocket();
+    stopSession();
+}
 
-    if (recvThread.joinable())
+void RemoteViewer::buildUi()
+{
+    setStyleSheet(
+        "QWidget { color: #e8edf7; font-size: 14px; }"
+        "QWidget#connectPage, QWidget#sessionPage { background: #141820; }"
+        "QFrame#connectCard { background: #222836; border: 1px solid #31384a; border-radius: 18px; }"
+        "QFrame#toolbar { background: #1b2130; border: none; border-bottom: 1px solid #2c3344; }"
+        "QLabel#appTitle { font-size: 26px; font-weight: 700; background: transparent; }"
+        "QLabel#appSubtitle, QLabel#hintLabel { color: #a7b0c3; background: transparent; }"
+        "QLabel#fieldLabel { color: #c5cedf; background: transparent; font-size: 12px; }"
+        "QLabel#formError { color: #ff8f8f; background: transparent; }"
+        "QLabel#statusText { background: transparent; }"
+        "QLabel#remoteImage { background: #05070b; }"
+        "QLabel#sessionOverlay { background-color: rgba(8, 10, 16, 210); color: white; font-size: 20px; }"
+        "QLabel#infoLabel { background-color: rgba(0, 0, 0, 170); color: white; border-radius: 8px; padding: 10px; }"
+        "QLineEdit, QSpinBox {"
+        "  background: #121722; color: #f4f7fb; border: 1px solid #3a4256;"
+        "  border-radius: 8px; padding: 8px; min-height: 22px; }"
+        "QSpinBox { min-width: 108px; }"
+        "QRadioButton, QCheckBox { background: transparent; spacing: 8px; }"
+        "QPushButton {"
+        "  background: #2c3448; color: #f4f7fb; border: 1px solid #3d465c;"
+        "  border-radius: 8px; padding: 8px 14px; }"
+        "QPushButton:hover { background: #384258; }"
+        "QPushButton:checked { background: #2f6fed; border-color: #2f6fed; }"
+        "QPushButton#primaryButton { background: #2f6fed; border: none; font-weight: 600; padding: 10px 16px; }"
+        "QPushButton#primaryButton:hover { background: #4b86f6; }"
+        "QPushButton#dangerButton { background: #9a3442; border: none; }"
+        "QPushButton#dangerButton:hover { background: #b14352; }"
+        "QScrollArea { background: #05070b; border: none; }");
+
+    stack = new QStackedWidget(this);
+    connectPage = buildConnectPage();
+    sessionPage = buildSessionPage();
+    stack->addWidget(connectPage);
+    stack->addWidget(sessionPage);
+
+    auto *root = new QVBoxLayout(this);
+    root->setContentsMargins(0, 0, 0, 0);
+    root->setSpacing(0);
+    root->addWidget(stack);
+    showConnectPage();
+}
+
+QWidget *RemoteViewer::buildConnectPage()
+{
+    auto *page = new QWidget;
+    page->setObjectName("connectPage");
+    auto *outer = new QVBoxLayout(page);
+    outer->setContentsMargins(24, 24, 24, 24);
+    outer->addStretch(1);
+
+    auto *row = new QHBoxLayout;
+    row->addStretch(1);
+    auto *card = new QFrame;
+    card->setObjectName("connectCard");
+    card->setFixedWidth(480);
+    auto *form = new QVBoxLayout(card);
+    form->setContentsMargins(28, 26, 28, 22);
+    form->setSpacing(10);
+
+    auto *title = new QLabel("RemoteControl");
+    title->setObjectName("appTitle");
+    auto *subtitle = new QLabel("连接到正在运行 RemoteServer 的电脑。共享密钥要和对方一致。");
+    subtitle->setObjectName("appSubtitle");
+    subtitle->setWordWrap(true);
+
+    directRadio = new QRadioButton("直连");
+    relayRadio = new QRadioButton("经中继");
+    directRadio->setChecked(config.relayHost.empty());
+    relayRadio->setChecked(!config.relayHost.empty());
+    auto *modeRow = new QHBoxLayout;
+    modeRow->addWidget(directRadio);
+    modeRow->addSpacing(16);
+    modeRow->addWidget(relayRadio);
+    modeRow->addStretch(1);
+
+    directFields = new QWidget;
+    auto *directLayout = new QVBoxLayout(directFields);
+    directLayout->setContentsMargins(0, 0, 0, 0);
+    directLayout->setSpacing(6);
+    auto *directRow = new QHBoxLayout;
+    auto *hostCol = new QVBoxLayout;
+    hostCol->setSpacing(4);
+    hostEdit = new QLineEdit(QString::fromStdString(config.host));
+    hostEdit->setPlaceholderText("主机名或 IP");
+    hostCol->addWidget(fieldLabel("主机"));
+    hostCol->addWidget(hostEdit);
+    auto *portCol = new QVBoxLayout;
+    portCol->setSpacing(4);
+    portSpin = new QSpinBox;
+    portSpin->setRange(1, 65535);
+    portSpin->setValue(config.port == 0 ? 9999 : config.port);
+    portCol->addWidget(fieldLabel("端口"));
+    portCol->addWidget(portSpin);
+    directRow->addLayout(hostCol, 1);
+    directRow->addLayout(portCol);
+    directLayout->addLayout(directRow);
+
+    relayFields = new QWidget;
+    auto *relayLayout = new QVBoxLayout(relayFields);
+    relayLayout->setContentsMargins(0, 0, 0, 0);
+    relayLayout->setSpacing(6);
+    auto *relayRow = new QHBoxLayout;
+    auto *relayHostCol = new QVBoxLayout;
+    relayHostCol->setSpacing(4);
+    relayHostEdit = new QLineEdit(QString::fromStdString(config.relayHost));
+    relayHostEdit->setPlaceholderText("中继主机");
+    relayHostCol->addWidget(fieldLabel("中继主机"));
+    relayHostCol->addWidget(relayHostEdit);
+    auto *relayPortCol = new QVBoxLayout;
+    relayPortCol->setSpacing(4);
+    relayPortSpin = new QSpinBox;
+    relayPortSpin->setRange(1, 65535);
+    relayPortSpin->setValue(config.relayPort == 0 ? 9999 : config.relayPort);
+    relayPortCol->addWidget(fieldLabel("端口"));
+    relayPortCol->addWidget(relayPortSpin);
+    relayRow->addLayout(relayHostCol, 1);
+    relayRow->addLayout(relayPortCol);
+    roomEdit = new QLineEdit(QString::fromStdString(config.room));
+    roomEdit->setPlaceholderText("房间名");
+    relayLayout->addLayout(relayRow);
+    relayLayout->addWidget(fieldLabel("房间"));
+    relayLayout->addWidget(roomEdit);
+
+    secretEdit = new QLineEdit(QString::fromStdString(config.secret));
+    secretEdit->setEchoMode(QLineEdit::Password);
+    secretEdit->setPlaceholderText("至少 8 个字符");
+    showSecretCheck = new QCheckBox("显示密钥");
+
+    tlsFields = new QWidget;
+    auto *tlsLayout = new QVBoxLayout(tlsFields);
+    tlsLayout->setContentsMargins(0, 0, 0, 0);
+    tlsLayout->setSpacing(6);
+    tlsCheck = new QCheckBox("使用证书 TLS（默认关闭，不能和中继一起用）");
+    tlsCheck->setChecked(config.useTls);
+    auto *caRow = new QHBoxLayout;
+    caEdit = new QLineEdit(QString::fromStdString(config.tlsCa));
+    caEdit->setPlaceholderText("CA 证书，自签时就是服务端的证书");
+    auto *browse = new QPushButton("浏览");
+    caRow->addWidget(caEdit, 1);
+    caRow->addWidget(browse);
+    tlsLayout->addWidget(tlsCheck);
+    tlsLayout->addWidget(fieldLabel("CA 证书"));
+    tlsLayout->addLayout(caRow);
+#ifndef REMOTE_HAS_OPENSSL
+    tlsCheck->setEnabled(false);
+    tlsCheck->setChecked(false);
+    caEdit->setEnabled(false);
+    browse->setEnabled(false);
+    tlsCheck->setToolTip("这个构建没有 OpenSSL，不能使用 TLS");
+#endif
+
+    formError = new QLabel;
+    formError->setObjectName("formError");
+    formError->setWordWrap(true);
+
+    auto *connectButton = new QPushButton("连接");
+    connectButton->setObjectName("primaryButton");
+    connectButton->setDefault(true);
+    connectButton->setCursor(Qt::PointingHandCursor);
+
+    auto *hint = new QLabel("命令行和 config.ini 仍然有效。启动时如果已经写了密钥，会直接开始连接。");
+    hint->setObjectName("hintLabel");
+    hint->setWordWrap(true);
+
+    form->addWidget(title);
+    form->addWidget(subtitle);
+    form->addSpacing(6);
+    form->addLayout(modeRow);
+    form->addWidget(directFields);
+    form->addWidget(relayFields);
+    form->addWidget(fieldLabel("共享密钥"));
+    form->addWidget(secretEdit);
+    form->addWidget(showSecretCheck);
+    form->addWidget(tlsFields);
+    form->addWidget(formError);
+    form->addWidget(connectButton);
+    form->addWidget(hint);
+
+    row->addWidget(card);
+    row->addStretch(1);
+    outer->addLayout(row);
+    outer->addStretch(1);
+
+    connect(directRadio, &QRadioButton::toggled, this, &RemoteViewer::onModeChanged);
+    connect(connectButton, &QPushButton::clicked, this, &RemoteViewer::onConnectClicked);
+    connect(secretEdit, &QLineEdit::returnPressed, this, &RemoteViewer::onConnectClicked);
+    connect(hostEdit, &QLineEdit::returnPressed, this, &RemoteViewer::onConnectClicked);
+    connect(roomEdit, &QLineEdit::returnPressed, this, &RemoteViewer::onConnectClicked);
+    connect(showSecretCheck, &QCheckBox::toggled, this, [this](bool checked)
+            { secretEdit->setEchoMode(checked ? QLineEdit::Normal : QLineEdit::Password); });
+    connect(browse, &QPushButton::clicked, this, &RemoteViewer::onBrowseCa);
+    connect(tlsCheck, &QCheckBox::toggled, caEdit, &QLineEdit::setEnabled);
+    caEdit->setEnabled(tlsCheck->isChecked());
+    onModeChanged();
+    return page;
+}
+
+QWidget *RemoteViewer::buildSessionPage()
+{
+    auto *page = new QWidget;
+    page->setObjectName("sessionPage");
+    auto *layout = new QVBoxLayout(page);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(0);
+
+    auto *toolbar = new QFrame;
+    toolbar->setObjectName("toolbar");
+    toolbar->setFixedHeight(52);
+    auto *bar = new QHBoxLayout(toolbar);
+    bar->setContentsMargins(14, 8, 14, 8);
+    bar->setSpacing(8);
+
+    statusDot = new QLabel;
+    statusDot->setFixedSize(10, 10);
+    statusText = new QLabel("未连接");
+    statusText->setObjectName("statusText");
+
+    fitButton = new QPushButton("适应窗口");
+    originalButton = new QPushButton("原始大小");
+    statsButton = new QPushButton("统计");
+    fullButton = new QPushButton("全屏");
+    auto *disconnectButton = new QPushButton("断开");
+    disconnectButton->setObjectName("dangerButton");
+    fitButton->setCheckable(true);
+    originalButton->setCheckable(true);
+    statsButton->setCheckable(true);
+    fitButton->setChecked(true);
+    statsButton->setChecked(true);
+    fitButton->setToolTip("适应窗口 (Ctrl+0)");
+    originalButton->setToolTip("原始大小 (Ctrl+1)");
+    statsButton->setToolTip("显示或隐藏统计 (Ctrl+Shift+S)");
+    fullButton->setToolTip("全屏 (F11)，Esc 退出全屏");
+    disconnectButton->setToolTip("断开 (Ctrl+Shift+D)");
+    for (QPushButton *button : {fitButton, originalButton, statsButton, fullButton, disconnectButton})
     {
-        recvThread.join();
+        button->setCursor(Qt::PointingHandCursor);
     }
+
+    bar->addWidget(statusDot, 0, Qt::AlignVCenter);
+    bar->addWidget(statusText);
+    bar->addStretch(1);
+    bar->addWidget(fitButton);
+    bar->addWidget(originalButton);
+    bar->addWidget(statsButton);
+    bar->addWidget(fullButton);
+    bar->addWidget(disconnectButton);
+
+    scroll = new QScrollArea;
+    scroll->setFrameShape(QFrame::NoFrame);
+    scroll->setAlignment(Qt::AlignCenter);
+    scroll->setWidgetResizable(true);
+    imageLabel = new QLabel;
+    imageLabel->setObjectName("remoteImage");
+    imageLabel->setAlignment(Qt::AlignCenter);
+    imageLabel->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+    scroll->setWidget(imageLabel);
+    scroll->viewport()->setMouseTracking(true);
+    scroll->viewport()->setCursor(Qt::BlankCursor);
+    scroll->viewport()->installEventFilter(this);
+
+    infoLabel = new QLabel(scroll->viewport());
+    infoLabel->setObjectName("infoLabel");
+    infoLabel->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+    infoLabel->setMinimumWidth(220);
+
+    overlayLabel = new QLabel(scroll->viewport());
+    overlayLabel->setObjectName("sessionOverlay");
+    overlayLabel->setAlignment(Qt::AlignCenter);
+    overlayLabel->hide();
+
+    layout->addWidget(toolbar);
+    layout->addWidget(scroll, 1);
+
+    connect(fitButton, &QPushButton::clicked, this, &RemoteViewer::onFitClicked);
+    connect(originalButton, &QPushButton::clicked, this, &RemoteViewer::onOriginalClicked);
+    connect(statsButton, &QPushButton::toggled, this, &RemoteViewer::onStatsToggled);
+    connect(fullButton, &QPushButton::clicked, this, &RemoteViewer::onFullscreenToggled);
+    connect(disconnectButton, &QPushButton::clicked, this, &RemoteViewer::onDisconnectClicked);
+
+    sessionShortcut(this, QKeySequence(Qt::Key_F11), [this]() { onFullscreenToggled(); });
+    sessionShortcut(this, QKeySequence(Qt::CTRL | Qt::Key_0), [this]() { onFitClicked(); });
+    sessionShortcut(this, QKeySequence(Qt::CTRL | Qt::Key_1), [this]() { onOriginalClicked(); });
+    sessionShortcut(this, QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_S), [this]() { statsButton->toggle(); });
+    sessionShortcut(this, QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_D), [this]() { onDisconnectClicked(); });
+    escShortcut = sessionShortcut(this, QKeySequence(Qt::Key_Escape), [this]() {
+        if (isFullScreen())
+        {
+            onFullscreenToggled();
+        }
+    });
+
+    applyScaleMode();
+    return page;
+}
+
+void RemoteViewer::showConnectPage()
+{
+    stack->setCurrentWidget(connectPage);
+    const auto shortcuts = findChildren<QShortcut *>();
+    for (QShortcut *shortcut : shortcuts)
+    {
+        shortcut->setEnabled(false);
+    }
+    if (isFullScreen())
+    {
+        showNormal();
+        fullButton->setText("全屏");
+    }
+}
+
+void RemoteViewer::showSessionPage()
+{
+    stack->setCurrentWidget(sessionPage);
+    const auto shortcuts = findChildren<QShortcut *>();
+    for (QShortcut *shortcut : shortcuts)
+    {
+        shortcut->setEnabled(shortcut != escShortcut);
+    }
+    if (escShortcut != nullptr)
+    {
+        escShortcut->setEnabled(isFullScreen());
+    }
+    setFocus();
+    positionChrome();
+}
+
+bool RemoteViewer::applyForm()
+{
+    const QString secret = secretEdit->text();
+    if (secret.size() < AppConfig::kMinSecretLength)
+    {
+        setFormError("共享密钥至少 8 个字符。");
+        return false;
+    }
+
+    const bool useRelay = relayRadio->isChecked();
+    if (useRelay)
+    {
+        const QString host = relayHostEdit->text().trimmed();
+        const QString room = roomEdit->text().trimmed();
+        if (host.isEmpty() || room.isEmpty())
+        {
+            setFormError("中继需要主机和房间名。");
+            return false;
+        }
+        config.relayHost = host.toStdString();
+        config.relayPort = static_cast<unsigned short>(relayPortSpin->value());
+        config.room = room.toStdString();
+        config.useTls = false;
+    }
+    else
+    {
+        const QString host = hostEdit->text().trimmed();
+        if (host.isEmpty())
+        {
+            setFormError("请填写主机地址。");
+            return false;
+        }
+        config.host = host.toStdString();
+        config.port = static_cast<unsigned short>(portSpin->value());
+        config.relayHost.clear();
+        config.relayPort = 0;
+        config.room.clear();
+        config.useTls = tlsCheck->isChecked();
+        config.tlsCa = caEdit->text().trimmed().toStdString();
+        if (config.useTls && config.tlsCa.empty())
+        {
+            setFormError("打开 TLS 时需要选择 CA 证书。");
+            return false;
+        }
+    }
+
+    config.secret = secret.toStdString();
+    setFormError({});
+    return true;
+}
+
+void RemoteViewer::setFormError(const QString &text)
+{
+    formError->setText(text);
+}
+
+void RemoteViewer::onConnectClicked()
+{
+    if (running)
+    {
+        return;
+    }
+    if (!applyForm())
+    {
+        return;
+    }
+#ifdef REMOTE_HAS_OPENSSL
+    if (config.useTls && !TlsIo::initClient(config.tlsCa))
+    {
+        setFormError("TLS 初始化失败，请检查 CA 证书。");
+        return;
+    }
+#else
+    if (config.useTls)
+    {
+        setFormError("这个构建没有 OpenSSL，不能使用 TLS。");
+        return;
+    }
+#endif
+    start();
+}
+
+void RemoteViewer::onDisconnectClicked()
+{
+    if (stack->currentWidget() != sessionPage && !running)
+    {
+        return;
+    }
+    stopSession();
+    imageLabel->clear();
+    lastFrame = {};
+    controlReady.store(false);
+    connectionStatus = "未连接";
+    setOverlay(false, {});
+    updateInfoLabel();
+    setWindowTitle("RemoteControl");
+    showConnectPage();
+}
+
+void RemoteViewer::onModeChanged()
+{
+    const bool direct = directRadio->isChecked();
+    directFields->setVisible(direct);
+    relayFields->setVisible(!direct);
+    tlsFields->setVisible(direct);
+}
+
+void RemoteViewer::onBrowseCa()
+{
+    const QString path = QFileDialog::getOpenFileName(
+        this,
+        "选择 CA 证书",
+        {},
+        "证书 (*.crt *.pem *.cer);;所有文件 (*)");
+    if (!path.isEmpty())
+    {
+        caEdit->setText(path);
+        tlsCheck->setChecked(true);
+    }
+}
+
+void RemoteViewer::onFitClicked()
+{
+    if (stack->currentWidget() != sessionPage)
+    {
+        return;
+    }
+    fitToWindow = true;
+    fitButton->setChecked(true);
+    originalButton->setChecked(false);
+    applyScaleMode();
+    setFocus();
+}
+
+void RemoteViewer::onOriginalClicked()
+{
+    if (stack->currentWidget() != sessionPage)
+    {
+        return;
+    }
+    fitToWindow = false;
+    fitButton->setChecked(false);
+    originalButton->setChecked(true);
+    applyScaleMode();
+    setFocus();
+}
+
+void RemoteViewer::onStatsToggled(bool checked)
+{
+    statsVisible = checked;
+    if (infoLabel != nullptr)
+    {
+        infoLabel->setVisible(checked);
+        infoLabel->raise();
+    }
+}
+
+void RemoteViewer::onFullscreenToggled()
+{
+    if (stack->currentWidget() != sessionPage)
+    {
+        return;
+    }
+    if (isFullScreen())
+    {
+        showNormal();
+        fullButton->setText("全屏");
+    }
+    else
+    {
+        showFullScreen();
+        fullButton->setText("退出全屏");
+    }
+    if (escShortcut != nullptr)
+    {
+        escShortcut->setEnabled(isFullScreen());
+    }
+    setFocus();
+}
+
+void RemoteViewer::applyScaleMode()
+{
+    if (scroll == nullptr || imageLabel == nullptr)
+    {
+        return;
+    }
+    if (fitToWindow)
+    {
+        scroll->setWidgetResizable(true);
+        scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        scroll->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        imageLabel->setMinimumSize(0, 0);
+        imageLabel->setMaximumSize(QWIDGETSIZE_MAX, QWIDGETSIZE_MAX);
+        imageLabel->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+    }
+    else
+    {
+        scroll->setWidgetResizable(false);
+        scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+        scroll->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+        imageLabel->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+        if (!lastFrame.isNull())
+        {
+            imageLabel->setFixedSize(lastFrame.size());
+        }
+    }
+    if (!lastFrame.isNull())
+    {
+        present(lastFrame);
+    }
+}
+
+void RemoteViewer::positionChrome()
+{
+    if (scroll == nullptr || scroll->viewport() == nullptr)
+    {
+        return;
+    }
+    const QSize view = scroll->viewport()->size();
+    if (infoLabel != nullptr)
+    {
+        infoLabel->adjustSize();
+        infoLabel->move(std::max(8, view.width() - infoLabel->width() - 12), 12);
+        infoLabel->setVisible(statsVisible);
+        infoLabel->raise();
+    }
+    if (overlayLabel != nullptr)
+    {
+        overlayLabel->setGeometry(0, 0, view.width(), view.height());
+        overlayLabel->raise();
+    }
+}
+
+void RemoteViewer::setOverlay(bool visible, const QString &text)
+{
+    if (overlayLabel == nullptr)
+    {
+        return;
+    }
+    overlayLabel->setText(text);
+    overlayLabel->setVisible(visible);
+    if (visible)
+    {
+        positionChrome();
+        overlayLabel->raise();
+    }
+}
+
+QString RemoteViewer::targetText() const
+{
+    if (!config.relayHost.empty())
+    {
+        return QString::fromStdString(config.relayHost) + ":" + QString::number(config.relayPort) +
+               "/" + QString::fromStdString(config.room);
+    }
+    return QString::fromStdString(config.host) + ":" + QString::number(config.port);
 }
 
 void RemoteViewer::start()
 {
-    if (recvThread.joinable())
+    if (running)
     {
         return;
     }
+    if (recvThread.joinable())
+    {
+        recvThread.join();
+    }
+    if (!config.hasSecret())
+    {
+        setFormError("共享密钥至少 8 个字符。");
+        showConnectPage();
+        return;
+    }
+
+    totalFrameCount = 0;
+    lastFrameSize = 0;
+    currentFps = 0;
+    fpsFrameCount = 0;
+    fpsTimer.restart();
+    imageWidth = 0;
+    imageHeight = 0;
+    lastFrame = {};
+    imageLabel->clear();
 
     running = true;
-    recvThread = std::thread([this]()
+    const QString target = targetText();
+    setWindowTitle("RemoteControl — " + target);
+    showSessionPage();
+    setOverlay(true, "正在连接 " + target);
+    postStatus("连接中 " + target);
+
+    recvThread = std::thread([this, target]()
                              {
                                  int delayMs = 500;
-                                 const QString target = config.relayHost.empty()
-                                                            ? QString::fromStdString(config.host) + ":" + QString::number(config.port)
-                                                            : QString::fromStdString(config.relayHost) + ":" + QString::number(config.relayPort) + "/" + QString::fromStdString(config.room);
-
                                  while (running)
                                  {
                                      postStatus("连接中 " + target);
@@ -147,7 +762,18 @@ void RemoteViewer::start()
                                      sleepInterruptible(delayMs);
                                  }
 
-                                 running = false; });
+                                 running = false;
+                             });
+}
+
+void RemoteViewer::stopSession()
+{
+    running = false;
+    closeCurrentSocket();
+    if (recvThread.joinable())
+    {
+        recvThread.join();
+    }
 }
 
 void RemoteViewer::closeCurrentSocket()
@@ -346,7 +972,6 @@ void RemoteViewer::readUntilDrop()
                 packet.body.data(),
                 static_cast<int>(packet.body.size()));
 
-            // 切回 Qt 主线程更新 UI，收包线程不碰控件。
             QMetaObject::invokeMethod(
                 this,
                 [this, imageData]()
@@ -372,7 +997,6 @@ void RemoteViewer::readUntilDrop()
             continue;
         }
 
-        // 一帧可能拆成 SPS 和图像两个包。显示出来之前把这些 H.264 字节加在一起。
         pendingCompressedBytes += h264Len;
 
         std::vector<DecodedFrame> decodedFrames;
@@ -410,7 +1034,6 @@ void RemoteViewer::readUntilDrop()
                 continue;
             }
 
-            // 同一批包只记在最后一帧上，避免一个包解出多帧时把大小重复显示。
             const int shownBytes = (index + 1 == decodedFrames.size()) ? compressedBytes : 0;
             QMetaObject::invokeMethod(
                 this,
@@ -451,7 +1074,6 @@ void RemoteViewer::pace(const VideoPacketMeta &meta)
         std::max<int64_t>(1000, 1000000LL * meta.time_base_num / meta.time_base_den));
     if (target - now > frame)
     {
-        // 早到超过一帧：重对齐后马上显示，避免网络突发把延迟越堆越高。
         streamClockStart = now - std::chrono::microseconds(micros);
         return;
     }
@@ -516,19 +1138,27 @@ void RemoteViewer::updateVideoFrame(QImage image, int compressedBytes)
 
 void RemoteViewer::present(const QImage &image)
 {
-    if (image.isNull() || ui == nullptr || ui->imageLabel == nullptr)
+    if (image.isNull() || imageLabel == nullptr)
     {
         return;
     }
 
-    const QSize target = ui->imageLabel->size();
+    if (!fitToWindow)
+    {
+        imageLabel->setFixedSize(image.size());
+        imageLabel->setPixmap(QPixmap::fromImage(image));
+        return;
+    }
+
+    const QSize target = scroll != nullptr && scroll->viewport() != nullptr
+                             ? scroll->viewport()->size()
+                             : imageLabel->size();
     QImage fitted = image;
     if (target.width() > 1 && target.height() > 1)
     {
         fitted = image.scaled(target, Qt::KeepAspectRatio, Qt::SmoothTransformation);
     }
-
-    ui->imageLabel->setPixmap(QPixmap::fromImage(fitted));
+    imageLabel->setPixmap(QPixmap::fromImage(fitted));
 }
 
 void RemoteViewer::accountFrame(int byteSize)
@@ -551,47 +1181,63 @@ void RemoteViewer::accountFrame(int byteSize)
 void RemoteViewer::setConnectionStatus(QString status)
 {
     connectionStatus = std::move(status);
+    if (statusText != nullptr)
+    {
+        statusText->setText(connectionStatus);
+    }
+    QString color = "#8b93a7";
+    if (connectionStatus.startsWith("已连接"))
+    {
+        color = "#3dd68c";
+        setOverlay(false, {});
+    }
+    else if (connectionStatus.startsWith("认证失败"))
+    {
+        color = "#ff6b6b";
+        setOverlay(true, connectionStatus);
+    }
+    else if (connectionStatus.startsWith("连接失败") || connectionStatus.startsWith("已断开"))
+    {
+        color = "#f0b429";
+        setOverlay(true, connectionStatus);
+    }
+    else if (connectionStatus.startsWith("连接中"))
+    {
+        color = "#f0b429";
+        setOverlay(true, connectionStatus);
+    }
+    if (statusDot != nullptr)
+    {
+        statusDot->setStyleSheet(QString("background: %1; border-radius: 5px;").arg(color));
+    }
     updateInfoLabel();
 }
 
 void RemoteViewer::updateInfoLabel()
 {
+    if (infoLabel == nullptr)
+    {
+        return;
+    }
     const QString compressed = lastFrameSize >= 1024
                                    ? QString("%1 KB").arg(lastFrameSize / 1024.0, 0, 'f', 1)
                                    : QString("%1 B").arg(lastFrameSize);
-    const QString text = QString("状态: %1\nFPS: %2\nFrame: %3\nH.264: %4\nRes: %5 x %6")
+    const QString text = QString("状态: %1\n帧率: %2\n帧: %3\nH.264: %4\n分辨率: %5 x %6")
                              .arg(connectionStatus)
                              .arg(currentFps, 0, 'f', 1)
                              .arg(totalFrameCount)
                              .arg(compressed)
                              .arg(imageWidth)
                              .arg(imageHeight);
-
-    ui->infoLabel->setText(text);
-    ui->infoLabel->raise();
+    infoLabel->setText(text);
+    positionChrome();
 }
 
 void RemoteViewer::resizeEvent(QResizeEvent *event)
 {
     QWidget::resizeEvent(event);
-
-    if (ui == nullptr)
-    {
-        return;
-    }
-
-    if (ui->imageLabel != nullptr)
-    {
-        ui->imageLabel->setGeometry(0, 0, width(), height());
-    }
-
-    if (ui->infoLabel != nullptr)
-    {
-        ui->infoLabel->move(width() - ui->infoLabel->width() - 12, 12);
-        ui->infoLabel->raise();
-    }
-
-    if (!lastFrame.isNull())
+    positionChrome();
+    if (fitToWindow && !lastFrame.isNull())
     {
         present(lastFrame);
     }
@@ -603,13 +1249,13 @@ bool RemoteViewer::mapToCapture(QPointF pos, int &x, int &y) const
     const int shownH = imageHeight > 0 ? imageHeight : frameHeight;
     const int capW = captureWidth > 0 ? captureWidth : shownW;
     const int capH = captureHeight > 0 ? captureHeight : shownH;
-    if (shownW <= 0 || shownH <= 0 || ui == nullptr || ui->imageLabel == nullptr)
+    if (shownW <= 0 || shownH <= 0 || imageLabel == nullptr)
     {
         return false;
     }
 
-    const double labelW = ui->imageLabel->width();
-    const double labelH = ui->imageLabel->height();
+    const double labelW = imageLabel->width();
+    const double labelH = imageLabel->height();
     const double scale = std::min(labelW / shownW, labelH / shownH);
     if (scale <= 0)
     {
@@ -698,47 +1344,89 @@ void RemoteViewer::sendMouseButton(Qt::MouseButton button, bool down)
     sendInts(CMD_MOUSE_BUTTON, {id, down ? 1 : 0});
 }
 
-void RemoteViewer::mouseMoveEvent(QMouseEvent *event)
+void RemoteViewer::handleViewportMouse(QMouseEvent *event, bool press, bool release)
 {
-    sendMouseMove(event->position());
-    QWidget::mouseMoveEvent(event);
+    if (overlayLabel != nullptr && overlayLabel->isVisible())
+    {
+        return;
+    }
+    if (stack == nullptr || stack->currentWidget() != sessionPage || imageLabel == nullptr || scroll == nullptr)
+    {
+        return;
+    }
+    const QPointF local = imageLabel->mapFrom(scroll->viewport(), event->position());
+    if (press)
+    {
+        setFocus();
+    }
+    sendMouseMove(local);
+    if (press)
+    {
+        sendMouseButton(event->button(), true);
+    }
+    if (release)
+    {
+        sendMouseButton(event->button(), false);
+    }
 }
 
-void RemoteViewer::mousePressEvent(QMouseEvent *event)
+bool RemoteViewer::eventFilter(QObject *watched, QEvent *event)
 {
-    setFocus();
-    sendMouseMove(event->position());
-    sendMouseButton(event->button(), true);
-    QWidget::mousePressEvent(event);
-}
-
-void RemoteViewer::mouseReleaseEvent(QMouseEvent *event)
-{
-    sendMouseMove(event->position());
-    sendMouseButton(event->button(), false);
-    QWidget::mouseReleaseEvent(event);
-}
-
-void RemoteViewer::wheelEvent(QWheelEvent *event)
-{
-    sendInts(CMD_MOUSE_WHEEL, {event->angleDelta().y()});
-    QWidget::wheelEvent(event);
+    if (scroll != nullptr && watched == scroll->viewport())
+    {
+        if (event->type() == QEvent::Resize)
+        {
+            positionChrome();
+            if (fitToWindow && !lastFrame.isNull())
+            {
+                present(lastFrame);
+            }
+        }
+        else if (event->type() == QEvent::MouseMove)
+        {
+            handleViewportMouse(static_cast<QMouseEvent *>(event), false, false);
+            return true;
+        }
+        else if (event->type() == QEvent::MouseButtonPress)
+        {
+            handleViewportMouse(static_cast<QMouseEvent *>(event), true, false);
+            return true;
+        }
+        else if (event->type() == QEvent::MouseButtonRelease)
+        {
+            handleViewportMouse(static_cast<QMouseEvent *>(event), false, true);
+            return true;
+        }
+        else if (event->type() == QEvent::Wheel)
+        {
+            if (overlayLabel == nullptr || !overlayLabel->isVisible())
+            {
+                sendInts(CMD_MOUSE_WHEEL, {static_cast<QWheelEvent *>(event)->angleDelta().y()});
+            }
+            return true;
+        }
+    }
+    return QWidget::eventFilter(watched, event);
 }
 
 void RemoteViewer::keyPressEvent(QKeyEvent *event)
 {
-    if (!event->isAutoRepeat())
+    if (stack == nullptr || stack->currentWidget() != sessionPage || event->isAutoRepeat())
     {
-        sendInts(CMD_KEY, {event->key(), 1});
+        QWidget::keyPressEvent(event);
+        return;
     }
+    sendInts(CMD_KEY, {event->key(), 1});
     QWidget::keyPressEvent(event);
 }
 
 void RemoteViewer::keyReleaseEvent(QKeyEvent *event)
 {
-    if (!event->isAutoRepeat())
+    if (stack == nullptr || stack->currentWidget() != sessionPage || event->isAutoRepeat())
     {
-        sendInts(CMD_KEY, {event->key(), 0});
+        QWidget::keyReleaseEvent(event);
+        return;
     }
+    sendInts(CMD_KEY, {event->key(), 0});
     QWidget::keyReleaseEvent(event);
 }

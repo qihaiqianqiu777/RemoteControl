@@ -33,13 +33,6 @@ int main(int argc, char *argv[])
         return 1;
     }
 
-    if (!config.hasSecret())
-    {
-        const std::string message = AppConfig::missingSecretText();
-        QMessageBox::critical(nullptr, "RemoteControl", QString::fromStdString(message));
-        Log::error(message);
-        return 1;
-    }
     if (config.useTls && !config.relayHost.empty())
     {
         const std::string message = "--tls 只能用于直连，不能和 --relay 一起用";
@@ -80,7 +73,10 @@ int main(int argc, char *argv[])
     {
         RemoteViewer viewer(config);
         viewer.show();
-        viewer.start();
+        if (config.hasSecret())
+        {
+            viewer.start();
+        }
         ret = app.exec();
     }
 

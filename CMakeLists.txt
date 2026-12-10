@@ -127,7 +127,6 @@ qt_add_executable(RemoteQtClient
     qt_client/client_main.cpp
     qt_client/remote_viewer.h
     qt_client/remote_viewer.cpp
-    qt_client/qt_client.ui
 )
 
 target_include_directories(RemoteQtClient

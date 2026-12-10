@@ -263,66 +263,87 @@ public:
     }
 
     // recv() 不保证一次收到完整数据。
-    // 循环本身在 readExact 里，超时和断开在这里区分开。
-    static bool recvAll(SOCKET sock, char *buffer, int len)
+    // 一个字节都还没读到就超时，和读到一半才超时不是一回事：
+    // 前者只是这段时间没有新包，后者说明这一帧已经不完整。
+    static IoStatus recvAllStatus(SOCKET sock, char *buffer, int len, bool logIdleTimeout)
     {
-        const IoStatus status = readExact(
-            [&](char *dst, int want, int &n) -> IoStatus
+        if (len < 0)
+        {
+            return IoStatus::Error;
+        }
+        int received = 0;
+        while (received < len)
+        {
+            const int ret = transportRecv(sock, buffer + received, len - received);
+            if (ret == 0)
             {
-                const int ret = transportRecv(sock, dst, want);
-                if (ret == 0)
+                Log::info("peer disconnected");
+                return IoStatus::Closed;
+            }
+            if (ret == SOCKET_ERROR)
+            {
+                const int err = lastSocketError();
+                if (isTimeoutError(err))
                 {
-                    Log::info("peer disconnected");
-                    return IoStatus::Closed;
-                }
-                if (ret == SOCKET_ERROR)
-                {
-                    const int err = lastSocketError();
-                    if (isTimeoutError(err))
+                    if (received > 0)
                     {
                         Log::warn("recv timeout");
-                        return IoStatus::Timeout;
+                        return IoStatus::Error;
                     }
-                    Log::error("recv failed: " + socketErrorText());
-                    return IoStatus::Error;
+                    if (logIdleTimeout)
+                    {
+                        Log::warn("recv timeout");
+                    }
+                    return IoStatus::Timeout;
                 }
-                n = ret;
-                return IoStatus::Ok;
-            },
-            buffer,
-            len);
-
-        return status == IoStatus::Ok;
+                Log::error("recv failed: " + socketErrorText());
+                return IoStatus::Error;
+            }
+            if (ret < 0)
+            {
+                return IoStatus::Error;
+            }
+            received += ret;
+        }
+        return IoStatus::Ok;
     }
 
-    // 接收一个协议包
-    // return : 成功 true, 失败 false;
-    static bool recvPacket(SOCKET socketClient, Packet &packet, StreamCipher *crypto = nullptr)
+    static bool recvAll(SOCKET sock, char *buffer, int len)
+    {
+        return recvAllStatus(sock, buffer, len, true) == IoStatus::Ok;
+    }
+
+    // 接收一个协议包。logIdleTimeout 为 false 时，空闲超时不打日志，调用方可以继续等。
+    static IoStatus recvPacketStatus(SOCKET socketClient, Packet &packet, StreamCipher *crypto = nullptr, bool logIdleTimeout = true)
     {
         PacketHeader header{};
-        if (!recvAll(socketClient, reinterpret_cast<char *>(&header), sizeof(PacketHeader)))
+        const IoStatus headerStatus = recvAllStatus(socketClient, reinterpret_cast<char *>(&header), sizeof(PacketHeader), logIdleTimeout);
+        if (headerStatus != IoStatus::Ok)
         {
-            return false;
+            return headerStatus;
         }
 
         if (header.magic != Protocol::MAGIC)
         {
             Log::warn("invalid packet magic");
-            return false;
+            return IoStatus::Error;
         }
         if (header.body_len < 0 || header.body_len > Protocol::kMaxBodyLen)
         {
             Log::warn("invalid body_len: " + std::to_string(header.body_len));
-            return false;
+            return IoStatus::Error;
         }
 
         packet.header = header;
         packet.body.resize(static_cast<std::size_t>(header.body_len));
 
-        if (header.body_len > 0 &&
-            !recvAll(socketClient, packet.body.data(), header.body_len))
+        if (header.body_len > 0)
         {
-            return false;
+            const IoStatus bodyStatus = recvAllStatus(socketClient, packet.body.data(), header.body_len, logIdleTimeout);
+            if (bodyStatus != IoStatus::Ok)
+            {
+                return bodyStatus;
+            }
         }
 
         if (crypto != nullptr && crypto->enabled())
@@ -331,12 +352,19 @@ public:
             if (!crypto->open(packet.header.cmd, packet.body, plain))
             {
                 Log::warn("decrypt failed");
-                return false;
+                return IoStatus::Error;
             }
             packet.body = std::move(plain);
         }
 
-        return true;
+        return IoStatus::Ok;
+    }
+
+    // 接收一个协议包
+    // return : 成功 true, 失败 false;
+    static bool recvPacket(SOCKET socketClient, Packet &packet, StreamCipher *crypto = nullptr)
+    {
+        return recvPacketStatus(socketClient, packet, crypto, true) == IoStatus::Ok;
     }
 
     // send() 不保证一次把所有数据发出去。

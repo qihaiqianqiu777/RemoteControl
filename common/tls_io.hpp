@@ -48,6 +48,11 @@ public:
         {
             return false;
         }
+        if (clientCtx_ != nullptr)
+        {
+            SSL_CTX_free(clientCtx_);
+            clientCtx_ = nullptr;
+        }
         clientCtx_ = SSL_CTX_new(TLS_client_method());
         if (clientCtx_ == nullptr)
         {

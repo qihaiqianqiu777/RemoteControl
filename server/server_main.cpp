@@ -164,7 +164,13 @@ void receiveLoop(const std::shared_ptr<Viewer> &viewer)
     while (viewer->alive.load())
     {
         Packet packet;
-        if (!SocketUtils::recvPacket(viewer->sock, packet, &viewer->crypto))
+        // 观看端不操作时不会有键鼠包。超时只说明这段时间是空闲，连接还在。
+        const IoStatus status = SocketUtils::recvPacketStatus(viewer->sock, packet, &viewer->crypto, false);
+        if (status == IoStatus::Timeout)
+        {
+            continue;
+        }
+        if (status != IoStatus::Ok)
         {
             break;
         }
