@@ -14,11 +14,13 @@ endif()
 # 协议、握手和 BMP 这些不依赖 Windows / Qt / FFmpeg，Linux 上也能跑。
 add_executable(protocol_tests
     tests/protocol_test.cpp
+    qt_client/recent_store.cpp
 )
 
 target_include_directories(protocol_tests
     PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/common
+    ${CMAKE_CURRENT_SOURCE_DIR}/qt_client
 )
 
 if (MSVC)
@@ -98,6 +100,7 @@ endfunction()
 
 add_executable(RemoteServer
     server/server_main.cpp
+    server/viewer_hub.cpp
 )
 
 target_include_directories(RemoteServer
@@ -114,6 +117,22 @@ target_link_libraries(RemoteServer
 )
 
 remote_link_ffmpeg(RemoteServer)
+
+if (NOT WIN32)
+    add_executable(linux_key_inject
+        tests/linux_key_inject.cpp
+    )
+    target_include_directories(linux_key_inject
+        PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/common
+        ${CMAKE_CURRENT_SOURCE_DIR}/server
+    )
+    target_link_libraries(linux_key_inject
+        PRIVATE
+        X11::X11
+        X11::Xtst
+    )
+endif()
 if (OpenSSL_FOUND)
     target_compile_definitions(RemoteServer PRIVATE REMOTE_HAS_OPENSSL)
     target_link_libraries(RemoteServer PRIVATE OpenSSL::SSL OpenSSL::Crypto)
@@ -127,6 +146,14 @@ qt_add_executable(RemoteQtClient
     qt_client/client_main.cpp
     qt_client/remote_viewer.h
     qt_client/remote_viewer.cpp
+    qt_client/remote_viewer_session.cpp
+    qt_client/remote_viewer_input.cpp
+    qt_client/connect_page.hpp
+    qt_client/connect_page.cpp
+    qt_client/session_toolbar.hpp
+    qt_client/session_toolbar.cpp
+    qt_client/recent_store.hpp
+    qt_client/recent_store.cpp
 )
 
 target_include_directories(RemoteQtClient
@@ -172,6 +199,7 @@ target_link_libraries(CaptureProbe
 
 add_executable(RemoteRelay
     relay/relay_main.cpp
+    relay/relay_session.cpp
 )
 
 target_include_directories(RemoteRelay

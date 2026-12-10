@@ -67,7 +67,7 @@ enum Cmd
     CMD_MOUSE_MOVE = 300,     // 采集坐标系里的绝对位置
     CMD_MOUSE_BUTTON = 301,   // 1 左 2 中 3 右，以及按下或松开
     CMD_MOUSE_WHEEL = 302,
-    CMD_KEY = 303,            // Qt 键值，按下或松开
+    CMD_KEY = 303,            // Qt 键值、按下或松开，可选第三个 int32 是修饰位（小键盘）
     CMD_DISCONNECT = 600
 };
 

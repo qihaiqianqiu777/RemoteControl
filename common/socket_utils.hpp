@@ -45,6 +45,9 @@ using SOCKET = int;
 
 #include <string>
 
+// TCP 收发。包头一直是明文，用来分帧；握手之后的包体才加密。
+// 开了 --tls 时，读写改走 OpenSSL，调用方仍然用 sendPacket / recvPacket。
+// 中继自己不加密，所以这里的 TLS 只包直连。
 class SocketUtils
 {
 public:

@@ -83,6 +83,8 @@ struct EncodedPacket
     bool keyframe = false;
 };
 
+// 低延迟编码：ultrafast、zerolatency、baseline、不用 B 帧。
+// 不把 SPS/PPS 放到 extradata，每个关键帧自己带，新观看端才能中途加入。
 class H264Encoder
 {
 public:

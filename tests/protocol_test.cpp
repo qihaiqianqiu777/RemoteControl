@@ -4,6 +4,8 @@
 #include "config.hpp"
 #include "net_discover.hpp"
 #include "protocol.hpp"
+#include "recent_store.hpp"
+#include "remote_keys.hpp"
 #include "read_exact.hpp"
 #include "stream_crypto.hpp"
 
@@ -12,6 +14,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <sstream>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -424,6 +427,70 @@ void testDiscoverParsers()
           __LINE__);
 }
 
+void testKeyMap()
+{
+    const auto comma = resolveRemoteKey(RemoteKey::Comma, 0);
+    const auto less = resolveRemoteKey(RemoteKey::Less, 0);
+    check(comma.kind == RemoteKeyKind::Named && comma.named == RemoteNamedKey::Comma, "comma key", __LINE__);
+    check(less.kind == RemoteKeyKind::Named && less.named == RemoteNamedKey::Comma, "shifted comma is the same key", __LINE__);
+
+    const auto bang = resolveRemoteKey(RemoteKey::Exclam, 0);
+    const auto one = resolveRemoteKey('1', 0);
+    check(bang.kind == RemoteKeyKind::Digit && bang.value == '1' && !bang.numpad, "exclam is digit 1", __LINE__);
+    check(one.kind == RemoteKeyKind::Digit && one.value == '1' && !one.numpad, "digit 1", __LINE__);
+
+    const auto star = resolveRemoteKey(RemoteKey::Asterisk, RemoteKey::KeypadModifier);
+    const auto shifted8 = resolveRemoteKey(RemoteKey::Asterisk, 0);
+    check(star.named == RemoteNamedKey::KpMultiply && star.numpad, "keypad star", __LINE__);
+    check(shifted8.kind == RemoteKeyKind::Digit && shifted8.value == '8', "shift 8 star", __LINE__);
+
+    const auto home = resolveRemoteKey(RemoteKey::Home, RemoteKey::KeypadModifier);
+    check(home.named == RemoteNamedKey::Home, "keypad home stays home", __LINE__);
+    const auto kp5 = resolveRemoteKey('5', RemoteKey::KeypadModifier);
+    check(kp5.kind == RemoteKeyKind::Digit && kp5.numpad && kp5.value == '5', "keypad 5", __LINE__);
+
+    const auto caps = resolveRemoteKey(RemoteKey::CapsLock, 0);
+    check(caps.named == RemoteNamedKey::CapsLock, "caps lock", __LINE__);
+    const auto page = resolveRemoteKey(RemoteKey::PageDown, 0);
+    check(page.named == RemoteNamedKey::PageDown, "page down", __LINE__);
+    const auto f12 = resolveRemoteKey(RemoteKey::F1 + 11, 0);
+    check(f12.named == RemoteNamedKey::F && f12.value == 12, "f12", __LINE__);
+    check(resolveRemoteKey(0x01ffffff, 0).kind == RemoteKeyKind::Unmapped, "unknown key dropped", __LINE__);
+}
+
+void testRecentStore()
+{
+    const std::string path = "protocol_recent_test.txt";
+    std::remove(path.c_str());
+    RecentTarget direct;
+    direct.host = "127.0.0.1";
+    direct.port = 9999;
+    RecentTarget relay;
+    relay.useRelay = true;
+    relay.host = "relay.example";
+    relay.port = 9998;
+    relay.room = "demo room";
+    relay.useTls = false;
+    RecentStore::remember(path, direct);
+    RecentStore::remember(path, relay);
+    RecentStore::remember(path, direct);
+    const auto items = RecentStore::load(path);
+    check(items.size() == 2, "recent deduped", __LINE__);
+    check(!items[0].useRelay && items[0].host == "127.0.0.1", "latest is direct", __LINE__);
+    check(items[1].useRelay && items[1].room == "demo room", "relay kept", __LINE__);
+
+    std::ifstream in(path);
+    std::stringstream buffer;
+    buffer << in.rdbuf();
+    const std::string text = buffer.str();
+    check(text.find("secret") == std::string::npos, "recent file has no secret field", __LINE__);
+    check(text.find("super-secret-value") == std::string::npos, "planted secret absent", __LINE__);
+
+    const auto left = RecentStore::removeAt(path, 0);
+    check(left.size() == 1 && left[0].useRelay, "deleted the first recent row", __LINE__);
+    std::remove(path.c_str());
+}
+
 } // namespace
 
 int main()
@@ -437,6 +504,8 @@ int main()
     testChaChaAndStream();
     testConfig();
     testDiscoverParsers();
+    testKeyMap();
+    testRecentStore();
 
     if (g_failed != 0)
     {

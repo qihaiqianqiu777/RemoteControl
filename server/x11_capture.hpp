@@ -19,7 +19,8 @@
 #include <string>
 #include <vector>
 
-// Linux 桌面采集。用 X11 根窗口上鼠标所在的 RandR 输出，
+// Linux 桌面采集。用 X11 根窗口上鼠标所在的 RandR 输出。
+// XFixes 光标像素是预乘的 ARGB，画进画面时按热点对齐。
 // 优先 MIT-SHM，失败再退回 XGetImage。
 //
 // 输出和 Windows 路径一样是紧凑 BGRA，alpha 填 255。

@@ -27,6 +27,7 @@
 #include <thread>
 
 #include "config.hpp"
+#include "connect_page.hpp"
 #include "h264_decoder.hpp"
 #include "protocol.hpp"
 #include "socket_utils.hpp"
@@ -36,16 +37,11 @@
 #include <initializer_list>
 #include <vector>
 
-class QCheckBox;
 class QLabel;
-class QLineEdit;
-class QPushButton;
-class QRadioButton;
 class QScrollArea;
 class QShortcut;
-class QSpinBox;
 class QStackedWidget;
-class QWidget;
+class SessionToolbar;
 
 class RemoteViewer : public QWidget
 {
@@ -64,12 +60,11 @@ private slots:
     void setConnectionStatus(QString status);
     void onConnectClicked();
     void onDisconnectClicked();
-    void onModeChanged();
-    void onBrowseCa();
     void onFitClicked();
     void onOriginalClicked();
     void onStatsToggled(bool checked);
     void onFullscreenToggled();
+    void onBitrateSelected(int bitsPerSecond);
 
 private:
     enum class SessionResult
@@ -80,12 +75,10 @@ private:
     };
 
     void buildUi();
-    QWidget *buildConnectPage();
     QWidget *buildSessionPage();
     void showConnectPage();
     void showSessionPage();
-    bool applyForm();
-    void setFormError(const QString &text);
+    void rememberRequestFromConfig();
     void applyScaleMode();
     void positionChrome();
     void setOverlay(bool visible, const QString &text);
@@ -140,34 +133,16 @@ private:
     bool statsVisible = true;
 
     QStackedWidget *stack = nullptr;
-    QWidget *connectPage = nullptr;
+    ConnectPage *connectPage = nullptr;
     QWidget *sessionPage = nullptr;
-    QRadioButton *directRadio = nullptr;
-    QRadioButton *relayRadio = nullptr;
-    QWidget *directFields = nullptr;
-    QWidget *relayFields = nullptr;
-    QWidget *tlsFields = nullptr;
-    QLineEdit *hostEdit = nullptr;
-    QSpinBox *portSpin = nullptr;
-    QLineEdit *secretEdit = nullptr;
-    QCheckBox *showSecretCheck = nullptr;
-    QLineEdit *relayHostEdit = nullptr;
-    QSpinBox *relayPortSpin = nullptr;
-    QLineEdit *roomEdit = nullptr;
-    QCheckBox *tlsCheck = nullptr;
-    QLineEdit *caEdit = nullptr;
-    QLabel *formError = nullptr;
+    SessionToolbar *toolbar = nullptr;
     QScrollArea *scroll = nullptr;
     QLabel *imageLabel = nullptr;
     QLabel *infoLabel = nullptr;
     QLabel *overlayLabel = nullptr;
-    QLabel *statusDot = nullptr;
-    QLabel *statusText = nullptr;
-    QPushButton *fitButton = nullptr;
-    QPushButton *originalButton = nullptr;
-    QPushButton *statsButton = nullptr;
-    QPushButton *fullButton = nullptr;
     QShortcut *escShortcut = nullptr;
+    ConnectRequest lastRequest;
+    bool notedRecent = false;
 
     bool streamClockStarted = false;
     int64_t streamClockFirstPts = 0;

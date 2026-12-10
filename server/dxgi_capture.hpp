@@ -22,6 +22,8 @@
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
 
+// Desktop Duplication 抓不到系统光标，所以指针图案要另外合成进 BGRA。
+// 单色光标是 AND/XOR 两张位图，默认箭头就是这种。
 template <typename T>
 void SafeRelease(T *&p)
 {
