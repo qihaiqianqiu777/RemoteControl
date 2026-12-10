@@ -168,11 +168,17 @@ public:
 #endif
     }
 
-    void key(int key, bool down)
+    // modifiers 使用和 Qt::KeyboardModifier 相同的位，目前只认小键盘。
+    void key(int key, bool down, int modifiers = 0)
     {
         std::lock_guard<std::mutex> lock(mu_);
+        const ResolvedRemoteKey resolved = resolveRemoteKey(key, modifiers);
+        if (resolved.kind == RemoteKeyKind::Unmapped)
+        {
+            return;
+        }
 #if defined(_WIN32)
-        const WORD vk = qtKeyToVirtualKey(key);
+        const WORD vk = toVirtualKey(resolved);
         if (vk == 0)
         {
             return;
@@ -181,13 +187,17 @@ public:
         input.type = INPUT_KEYBOARD;
         input.ki.wVk = vk;
         input.ki.dwFlags = down ? 0 : KEYEVENTF_KEYUP;
+        if (needsExtendedFlag(resolved))
+        {
+            input.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
+        }
         SendInput(1, &input, sizeof(input));
 #else
         if (display_ == nullptr)
         {
             return;
         }
-        const KeySym sym = qtKeyToKeysym(key);
+        const KeySym sym = toKeysym(resolved);
         if (sym == 0)
         {
             return;
@@ -204,108 +214,251 @@ public:
 
 private:
 #if defined(_WIN32)
-    static WORD qtKeyToVirtualKey(int key)
+    static WORD toVirtualKey(const ResolvedRemoteKey &key)
     {
-        if (key >= 'A' && key <= 'Z')
+        if (key.kind == RemoteKeyKind::Letter)
         {
-            return static_cast<WORD>(key);
+            return static_cast<WORD>(key.value);
         }
-        if (key >= '0' && key <= '9')
+        if (key.kind == RemoteKeyKind::Digit)
         {
-            return static_cast<WORD>(key);
-        }
-        switch (key)
-        {
-        case RemoteKey::Space:
-            return VK_SPACE;
-        case RemoteKey::Escape:
-            return VK_ESCAPE;
-        case RemoteKey::Tab:
-            return VK_TAB;
-        case RemoteKey::Backspace:
-            return VK_BACK;
-        case RemoteKey::Return:
-        case RemoteKey::Enter:
-            return VK_RETURN;
-        case RemoteKey::Insert:
-            return VK_INSERT;
-        case RemoteKey::Delete:
-            return VK_DELETE;
-        case RemoteKey::Left:
-            return VK_LEFT;
-        case RemoteKey::Up:
-            return VK_UP;
-        case RemoteKey::Right:
-            return VK_RIGHT;
-        case RemoteKey::Down:
-            return VK_DOWN;
-        case RemoteKey::Shift:
-            return VK_SHIFT;
-        case RemoteKey::Control:
-            return VK_CONTROL;
-        case RemoteKey::Alt:
-            return VK_MENU;
-        case RemoteKey::Meta:
-            return VK_LWIN;
-        default:
-            if (key >= RemoteKey::F1 && key < RemoteKey::F1 + 12)
+            if (key.numpad)
             {
-                return static_cast<WORD>(VK_F1 + (key - RemoteKey::F1));
+                return static_cast<WORD>(VK_NUMPAD0 + (key.value - '0'));
+            }
+            return static_cast<WORD>(key.value);
+        }
+        switch (key.named)
+        {
+        case RemoteNamedKey::Space:
+            return VK_SPACE;
+        case RemoteNamedKey::Escape:
+            return VK_ESCAPE;
+        case RemoteNamedKey::Tab:
+            return VK_TAB;
+        case RemoteNamedKey::Backspace:
+            return VK_BACK;
+        case RemoteNamedKey::Return:
+        case RemoteNamedKey::KpEnter:
+            return VK_RETURN;
+        case RemoteNamedKey::Insert:
+            return VK_INSERT;
+        case RemoteNamedKey::Delete:
+            return VK_DELETE;
+        case RemoteNamedKey::Home:
+            return VK_HOME;
+        case RemoteNamedKey::End:
+            return VK_END;
+        case RemoteNamedKey::Left:
+            return VK_LEFT;
+        case RemoteNamedKey::Up:
+            return VK_UP;
+        case RemoteNamedKey::Right:
+            return VK_RIGHT;
+        case RemoteNamedKey::Down:
+            return VK_DOWN;
+        case RemoteNamedKey::PageUp:
+            return VK_PRIOR;
+        case RemoteNamedKey::PageDown:
+            return VK_NEXT;
+        case RemoteNamedKey::Shift:
+            return VK_SHIFT;
+        case RemoteNamedKey::Control:
+            return VK_CONTROL;
+        case RemoteNamedKey::Alt:
+            return VK_MENU;
+        case RemoteNamedKey::Meta:
+            return VK_LWIN;
+        case RemoteNamedKey::CapsLock:
+            return VK_CAPITAL;
+        case RemoteNamedKey::NumLock:
+            return VK_NUMLOCK;
+        case RemoteNamedKey::ScrollLock:
+            return VK_SCROLL;
+        case RemoteNamedKey::Print:
+            return VK_SNAPSHOT;
+        case RemoteNamedKey::Pause:
+            return VK_PAUSE;
+        case RemoteNamedKey::Menu:
+            return VK_APPS;
+        case RemoteNamedKey::Comma:
+            return VK_OEM_COMMA;
+        case RemoteNamedKey::Period:
+            return VK_OEM_PERIOD;
+        case RemoteNamedKey::Slash:
+            return VK_OEM_2;
+        case RemoteNamedKey::Semicolon:
+            return VK_OEM_1;
+        case RemoteNamedKey::Apostrophe:
+            return VK_OEM_7;
+        case RemoteNamedKey::Minus:
+            return VK_OEM_MINUS;
+        case RemoteNamedKey::Equal:
+            return VK_OEM_PLUS;
+        case RemoteNamedKey::BracketLeft:
+            return VK_OEM_4;
+        case RemoteNamedKey::BracketRight:
+            return VK_OEM_6;
+        case RemoteNamedKey::Backslash:
+            return VK_OEM_5;
+        case RemoteNamedKey::Grave:
+            return VK_OEM_3;
+        case RemoteNamedKey::KpAdd:
+            return VK_ADD;
+        case RemoteNamedKey::KpSubtract:
+            return VK_SUBTRACT;
+        case RemoteNamedKey::KpMultiply:
+            return VK_MULTIPLY;
+        case RemoteNamedKey::KpDivide:
+            return VK_DIVIDE;
+        case RemoteNamedKey::KpDecimal:
+            return VK_DECIMAL;
+        case RemoteNamedKey::F:
+            if (key.value >= 1 && key.value <= 24)
+            {
+                return static_cast<WORD>(VK_F1 + key.value - 1);
             }
             return 0;
+        }
+        return 0;
+    }
+
+    // 方向键、导航键和小键盘回车/除号要带扩展标志，否则会被当成小键盘区。
+    static bool needsExtendedFlag(const ResolvedRemoteKey &key)
+    {
+        if (key.kind != RemoteKeyKind::Named)
+        {
+            return false;
+        }
+        switch (key.named)
+        {
+        case RemoteNamedKey::Insert:
+        case RemoteNamedKey::Delete:
+        case RemoteNamedKey::Home:
+        case RemoteNamedKey::End:
+        case RemoteNamedKey::Left:
+        case RemoteNamedKey::Up:
+        case RemoteNamedKey::Right:
+        case RemoteNamedKey::Down:
+        case RemoteNamedKey::PageUp:
+        case RemoteNamedKey::PageDown:
+        case RemoteNamedKey::KpEnter:
+        case RemoteNamedKey::KpDivide:
+        case RemoteNamedKey::Print:
+            return true;
+        default:
+            return false;
         }
     }
 #else
-    static KeySym qtKeyToKeysym(int key)
+    static KeySym toKeysym(const ResolvedRemoteKey &key)
     {
-        if (key >= 'A' && key <= 'Z')
+        if (key.kind == RemoteKeyKind::Letter)
         {
-            return static_cast<KeySym>(XK_a + (key - 'A'));
+            return static_cast<KeySym>(XK_a + (key.value - 'A'));
         }
-        if (key >= '0' && key <= '9')
+        if (key.kind == RemoteKeyKind::Digit)
         {
-            return static_cast<KeySym>(XK_0 + (key - '0'));
-        }
-        switch (key)
-        {
-        case RemoteKey::Space:
-            return XK_space;
-        case RemoteKey::Escape:
-            return XK_Escape;
-        case RemoteKey::Tab:
-            return XK_Tab;
-        case RemoteKey::Backspace:
-            return XK_BackSpace;
-        case RemoteKey::Return:
-        case RemoteKey::Enter:
-            return XK_Return;
-        case RemoteKey::Insert:
-            return XK_Insert;
-        case RemoteKey::Delete:
-            return XK_Delete;
-        case RemoteKey::Left:
-            return XK_Left;
-        case RemoteKey::Up:
-            return XK_Up;
-        case RemoteKey::Right:
-            return XK_Right;
-        case RemoteKey::Down:
-            return XK_Down;
-        case RemoteKey::Shift:
-            return XK_Shift_L;
-        case RemoteKey::Control:
-            return XK_Control_L;
-        case RemoteKey::Alt:
-            return XK_Alt_L;
-        case RemoteKey::Meta:
-            return XK_Super_L;
-        default:
-            if (key >= RemoteKey::F1 && key < RemoteKey::F1 + 12)
+            if (key.numpad)
             {
-                return static_cast<KeySym>(XK_F1 + (key - RemoteKey::F1));
+                return static_cast<KeySym>(XK_KP_0 + (key.value - '0'));
+            }
+            return static_cast<KeySym>(XK_0 + (key.value - '0'));
+        }
+        switch (key.named)
+        {
+        case RemoteNamedKey::Space:
+            return XK_space;
+        case RemoteNamedKey::Escape:
+            return XK_Escape;
+        case RemoteNamedKey::Tab:
+            return XK_Tab;
+        case RemoteNamedKey::Backspace:
+            return XK_BackSpace;
+        case RemoteNamedKey::Return:
+            return XK_Return;
+        case RemoteNamedKey::KpEnter:
+            return XK_KP_Enter;
+        case RemoteNamedKey::Insert:
+            return XK_Insert;
+        case RemoteNamedKey::Delete:
+            return XK_Delete;
+        case RemoteNamedKey::Home:
+            return XK_Home;
+        case RemoteNamedKey::End:
+            return XK_End;
+        case RemoteNamedKey::Left:
+            return XK_Left;
+        case RemoteNamedKey::Up:
+            return XK_Up;
+        case RemoteNamedKey::Right:
+            return XK_Right;
+        case RemoteNamedKey::Down:
+            return XK_Down;
+        case RemoteNamedKey::PageUp:
+            return XK_Page_Up;
+        case RemoteNamedKey::PageDown:
+            return XK_Page_Down;
+        case RemoteNamedKey::Shift:
+            return XK_Shift_L;
+        case RemoteNamedKey::Control:
+            return XK_Control_L;
+        case RemoteNamedKey::Alt:
+            return XK_Alt_L;
+        case RemoteNamedKey::Meta:
+            return XK_Super_L;
+        case RemoteNamedKey::CapsLock:
+            return XK_Caps_Lock;
+        case RemoteNamedKey::NumLock:
+            return XK_Num_Lock;
+        case RemoteNamedKey::ScrollLock:
+            return XK_Scroll_Lock;
+        case RemoteNamedKey::Print:
+            return XK_Print;
+        case RemoteNamedKey::Pause:
+            return XK_Pause;
+        case RemoteNamedKey::Menu:
+            return XK_Menu;
+        case RemoteNamedKey::Comma:
+            return XK_comma;
+        case RemoteNamedKey::Period:
+            return XK_period;
+        case RemoteNamedKey::Slash:
+            return XK_slash;
+        case RemoteNamedKey::Semicolon:
+            return XK_semicolon;
+        case RemoteNamedKey::Apostrophe:
+            return XK_apostrophe;
+        case RemoteNamedKey::Minus:
+            return XK_minus;
+        case RemoteNamedKey::Equal:
+            return XK_equal;
+        case RemoteNamedKey::BracketLeft:
+            return XK_bracketleft;
+        case RemoteNamedKey::BracketRight:
+            return XK_bracketright;
+        case RemoteNamedKey::Backslash:
+            return XK_backslash;
+        case RemoteNamedKey::Grave:
+            return XK_grave;
+        case RemoteNamedKey::KpAdd:
+            return XK_KP_Add;
+        case RemoteNamedKey::KpSubtract:
+            return XK_KP_Subtract;
+        case RemoteNamedKey::KpMultiply:
+            return XK_KP_Multiply;
+        case RemoteNamedKey::KpDivide:
+            return XK_KP_Divide;
+        case RemoteNamedKey::KpDecimal:
+            return XK_KP_Decimal;
+        case RemoteNamedKey::F:
+            if (key.value >= 1 && key.value <= 35)
+            {
+                return static_cast<KeySym>(XK_F1 + key.value - 1);
             }
             return 0;
         }
+        return 0;
     }
 
     Display *display_ = nullptr;

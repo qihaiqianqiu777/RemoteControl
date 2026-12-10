@@ -15,6 +15,7 @@
 #include <cerrno>
 #include <csignal>
 #include <cstring>
+#include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -38,8 +39,15 @@ using SOCKET = int;
 #include "read_exact.hpp"
 #include "stream_crypto.hpp"
 
+#ifdef REMOTE_HAS_OPENSSL
+#include "tls_io.hpp"
+#endif
+
 #include <string>
 
+// TCP 收发。包头一直是明文，用来分帧；握手之后的包体才加密。
+// 开了 --tls 时，读写改走 OpenSSL，调用方仍然用 sendPacket / recvPacket。
+// 中继自己不加密，所以这里的 TLS 只包直连。
 class SocketUtils
 {
 public:
@@ -87,6 +95,12 @@ public:
     {
         if (sock != INVALID_SOCKET)
         {
+#ifdef REMOTE_HAS_OPENSSL
+            if (TlsIo::has(sock))
+            {
+                TlsIo::close(sock);
+            }
+#endif
 #if defined(_WIN32)
             closesocket(sock);
 #else
@@ -108,9 +122,9 @@ public:
     // Windows 的超时是毫秒 DWORD。Linux 是 timeval。
     static bool setTimeout(SOCKET sock, int option, int timeoutMs, const char *name)
     {
-        if (timeoutMs <= 0)
+        if (timeoutMs < 0)
         {
-            Log::warn(std::string(name) + " ignored non-positive timeout");
+            Log::warn(std::string(name) + " ignored negative timeout");
             return false;
         }
 
@@ -252,66 +266,87 @@ public:
     }
 
     // recv() 不保证一次收到完整数据。
-    // 循环本身在 readExact 里，超时和断开在这里区分开。
-    static bool recvAll(SOCKET sock, char *buffer, int len)
+    // 一个字节都还没读到就超时，和读到一半才超时不是一回事：
+    // 前者只是这段时间没有新包，后者说明这一帧已经不完整。
+    static IoStatus recvAllStatus(SOCKET sock, char *buffer, int len, bool logIdleTimeout)
     {
-        const IoStatus status = readExact(
-            [&](char *dst, int want, int &n) -> IoStatus
+        if (len < 0)
+        {
+            return IoStatus::Error;
+        }
+        int received = 0;
+        while (received < len)
+        {
+            const int ret = transportRecv(sock, buffer + received, len - received);
+            if (ret == 0)
             {
-                const int ret = recv(sock, dst, want, 0);
-                if (ret == 0)
+                Log::info("peer disconnected");
+                return IoStatus::Closed;
+            }
+            if (ret == SOCKET_ERROR)
+            {
+                const int err = lastSocketError();
+                if (isTimeoutError(err))
                 {
-                    Log::info("peer disconnected");
-                    return IoStatus::Closed;
-                }
-                if (ret == SOCKET_ERROR)
-                {
-                    const int err = lastSocketError();
-                    if (isTimeoutError(err))
+                    if (received > 0)
                     {
                         Log::warn("recv timeout");
-                        return IoStatus::Timeout;
+                        return IoStatus::Error;
                     }
-                    Log::error("recv failed: " + socketErrorText());
-                    return IoStatus::Error;
+                    if (logIdleTimeout)
+                    {
+                        Log::warn("recv timeout");
+                    }
+                    return IoStatus::Timeout;
                 }
-                n = ret;
-                return IoStatus::Ok;
-            },
-            buffer,
-            len);
-
-        return status == IoStatus::Ok;
+                Log::error("recv failed: " + socketErrorText());
+                return IoStatus::Error;
+            }
+            if (ret < 0)
+            {
+                return IoStatus::Error;
+            }
+            received += ret;
+        }
+        return IoStatus::Ok;
     }
 
-    // 接收一个协议包
-    // return : 成功 true, 失败 false;
-    static bool recvPacket(SOCKET socketClient, Packet &packet, StreamCipher *crypto = nullptr)
+    static bool recvAll(SOCKET sock, char *buffer, int len)
+    {
+        return recvAllStatus(sock, buffer, len, true) == IoStatus::Ok;
+    }
+
+    // 接收一个协议包。logIdleTimeout 为 false 时，空闲超时不打日志，调用方可以继续等。
+    static IoStatus recvPacketStatus(SOCKET socketClient, Packet &packet, StreamCipher *crypto = nullptr, bool logIdleTimeout = true)
     {
         PacketHeader header{};
-        if (!recvAll(socketClient, reinterpret_cast<char *>(&header), sizeof(PacketHeader)))
+        const IoStatus headerStatus = recvAllStatus(socketClient, reinterpret_cast<char *>(&header), sizeof(PacketHeader), logIdleTimeout);
+        if (headerStatus != IoStatus::Ok)
         {
-            return false;
+            return headerStatus;
         }
 
         if (header.magic != Protocol::MAGIC)
         {
             Log::warn("invalid packet magic");
-            return false;
+            return IoStatus::Error;
         }
         if (header.body_len < 0 || header.body_len > Protocol::kMaxBodyLen)
         {
             Log::warn("invalid body_len: " + std::to_string(header.body_len));
-            return false;
+            return IoStatus::Error;
         }
 
         packet.header = header;
         packet.body.resize(static_cast<std::size_t>(header.body_len));
 
-        if (header.body_len > 0 &&
-            !recvAll(socketClient, packet.body.data(), header.body_len))
+        if (header.body_len > 0)
         {
-            return false;
+            const IoStatus bodyStatus = recvAllStatus(socketClient, packet.body.data(), header.body_len, logIdleTimeout);
+            if (bodyStatus != IoStatus::Ok)
+            {
+                return bodyStatus;
+            }
         }
 
         if (crypto != nullptr && crypto->enabled())
@@ -320,12 +355,19 @@ public:
             if (!crypto->open(packet.header.cmd, packet.body, plain))
             {
                 Log::warn("decrypt failed");
-                return false;
+                return IoStatus::Error;
             }
             packet.body = std::move(plain);
         }
 
-        return true;
+        return IoStatus::Ok;
+    }
+
+    // 接收一个协议包
+    // return : 成功 true, 失败 false;
+    static bool recvPacket(SOCKET socketClient, Packet &packet, StreamCipher *crypto = nullptr)
+    {
+        return recvPacketStatus(socketClient, packet, crypto, true) == IoStatus::Ok;
     }
 
     // send() 不保证一次把所有数据发出去。
@@ -341,7 +383,7 @@ public:
 #else
             const int flags = MSG_NOSIGNAL;
 #endif
-            const int ret = send(sock, data + sent, len - sent, flags);
+            const int ret = transportSend(sock, data + sent, len - sent, flags);
 
             if (ret == SOCKET_ERROR)
             {
@@ -382,7 +424,109 @@ public:
             static_cast<int>(packet.size()));
     }
 
+    // 非阻塞 connect，超时返回 false 并关闭尝试。给中继下发的直连候选用。
+    static bool connectWithTimeout(SOCKET sock, const char *ip, unsigned short port, int timeoutMs)
+    {
+        if (ip == nullptr || ip[0] == '\0' || timeoutMs <= 0)
+        {
+            return false;
+        }
+#if defined(_WIN32)
+        u_long mode = 1;
+        ioctlsocket(sock, FIONBIO, &mode);
+#else
+        const int flags = fcntl(sock, F_GETFL, 0);
+        fcntl(sock, F_SETFL, flags | O_NONBLOCK);
+#endif
+        addrinfo hints{};
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_STREAM;
+        addrinfo *result = nullptr;
+        if (getaddrinfo(ip, nullptr, &hints, &result) != 0 || result == nullptr)
+        {
+            return false;
+        }
+        sockaddr_in address{};
+        address = *reinterpret_cast<sockaddr_in *>(result->ai_addr);
+        address.sin_port = htons(port);
+        freeaddrinfo(result);
+#if defined(_WIN32)
+        const int addrLen = static_cast<int>(sizeof(address));
+#else
+        const socklen_t addrLen = sizeof(address);
+#endif
+        const int rc = connect(sock, reinterpret_cast<sockaddr *>(&address), addrLen);
+        if (rc == 0)
+        {
+#if defined(_WIN32)
+            mode = 0;
+            ioctlsocket(sock, FIONBIO, &mode);
+#else
+            fcntl(sock, F_SETFL, flags);
+#endif
+            return true;
+        }
+#if defined(_WIN32)
+        fd_set fds;
+        FD_ZERO(&fds);
+        FD_SET(sock, &fds);
+        timeval tv{};
+        tv.tv_sec = timeoutMs / 1000;
+        tv.tv_usec = (timeoutMs % 1000) * 1000;
+        const int ready = select(0, nullptr, &fds, nullptr, &tv);
+#else
+        fd_set fds;
+        FD_ZERO(&fds);
+        FD_SET(sock, &fds);
+        timeval tv{};
+        tv.tv_sec = timeoutMs / 1000;
+        tv.tv_usec = (timeoutMs % 1000) * 1000;
+        const int ready = select(static_cast<int>(sock) + 1, nullptr, &fds, nullptr, &tv);
+#endif
+#if defined(_WIN32)
+        mode = 0;
+        ioctlsocket(sock, FIONBIO, &mode);
+#else
+        fcntl(sock, F_SETFL, flags);
+#endif
+        if (ready <= 0)
+        {
+            return false;
+        }
+        int soError = 0;
+#if defined(_WIN32)
+        int soLen = sizeof(soError);
+#else
+        socklen_t soLen = sizeof(soError);
+#endif
+        getsockopt(sock, SOL_SOCKET, SO_ERROR, reinterpret_cast<char *>(&soError), &soLen);
+        return soError == 0;
+    }
+
 private:
+    static int transportRecv(SOCKET sock, char *dst, int want)
+    {
+#ifdef REMOTE_HAS_OPENSSL
+        if (TlsIo::has(sock))
+        {
+            return TlsIo::read(sock, dst, want);
+        }
+#endif
+        return recv(sock, dst, want, 0);
+    }
+
+    static int transportSend(SOCKET sock, const char *data, int len, int flags)
+    {
+#ifdef REMOTE_HAS_OPENSSL
+        (void)flags;
+        if (TlsIo::has(sock))
+        {
+            return TlsIo::write(sock, data, len);
+        }
+#endif
+        return send(sock, data, len, flags);
+    }
+
     static int lastSocketError()
     {
 #if defined(_WIN32)

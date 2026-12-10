@@ -14,11 +14,13 @@ endif()
 # 协议、握手和 BMP 这些不依赖 Windows / Qt / FFmpeg，Linux 上也能跑。
 add_executable(protocol_tests
     tests/protocol_test.cpp
+    qt_client/recent_store.cpp
 )
 
 target_include_directories(protocol_tests
     PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/common
+    ${CMAKE_CURRENT_SOURCE_DIR}/qt_client
 )
 
 if (MSVC)
@@ -29,6 +31,12 @@ enable_testing()
 add_test(NAME protocol_tests COMMAND protocol_tests)
 
 find_package(Threads REQUIRED)
+find_package(OpenSSL)
+if (OpenSSL_FOUND)
+    message(STATUS "OpenSSL ${OPENSSL_VERSION}: --tls is available, default remains ChaCha20")
+else()
+    message(STATUS "OpenSSL not found: --tls will report that this build cannot use it")
+endif()
 
 if (WIN32)
     set(REMOTE_SOCKET_LIBS ws2_32)
@@ -92,6 +100,7 @@ endfunction()
 
 add_executable(RemoteServer
     server/server_main.cpp
+    server/viewer_hub.cpp
 )
 
 target_include_directories(RemoteServer
@@ -109,6 +118,26 @@ target_link_libraries(RemoteServer
 
 remote_link_ffmpeg(RemoteServer)
 
+if (NOT WIN32)
+    add_executable(linux_key_inject
+        tests/linux_key_inject.cpp
+    )
+    target_include_directories(linux_key_inject
+        PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/common
+        ${CMAKE_CURRENT_SOURCE_DIR}/server
+    )
+    target_link_libraries(linux_key_inject
+        PRIVATE
+        X11::X11
+        X11::Xtst
+    )
+endif()
+if (OpenSSL_FOUND)
+    target_compile_definitions(RemoteServer PRIVATE REMOTE_HAS_OPENSSL)
+    target_link_libraries(RemoteServer PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+endif()
+
 # ==============================
 # Qt 客户端
 # ==============================
@@ -117,7 +146,14 @@ qt_add_executable(RemoteQtClient
     qt_client/client_main.cpp
     qt_client/remote_viewer.h
     qt_client/remote_viewer.cpp
-    qt_client/qt_client.ui
+    qt_client/remote_viewer_session.cpp
+    qt_client/remote_viewer_input.cpp
+    qt_client/connect_page.hpp
+    qt_client/connect_page.cpp
+    qt_client/session_toolbar.hpp
+    qt_client/session_toolbar.cpp
+    qt_client/recent_store.hpp
+    qt_client/recent_store.cpp
 )
 
 target_include_directories(RemoteQtClient
@@ -133,6 +169,10 @@ target_link_libraries(RemoteQtClient
 )
 
 remote_link_ffmpeg(RemoteQtClient)
+if (OpenSSL_FOUND)
+    target_compile_definitions(RemoteQtClient PRIVATE REMOTE_HAS_OPENSSL)
+    target_link_libraries(RemoteQtClient PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+endif()
 
 # ==============================
 # 采集探针，不参与正常远程桌面流程。Linux 上会多链 XTest，探针本身不注入输入。
@@ -159,6 +199,7 @@ target_link_libraries(CaptureProbe
 
 add_executable(RemoteRelay
     relay/relay_main.cpp
+    relay/relay_session.cpp
 )
 
 target_include_directories(RemoteRelay

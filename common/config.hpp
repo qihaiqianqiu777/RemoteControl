@@ -23,6 +23,13 @@ struct AppConfig
     std::string relayHost;
     unsigned short relayPort = 0;
     std::string room;
+    bool advertiseDirect = true;
+    bool useTls = false;
+    std::string tlsCert;
+    std::string tlsKey;
+    std::string tlsCa;
+    std::string stunHost = "stun.l.google.com";
+    unsigned short stunPort = 19302;
     std::string logLevel = "info";
     std::string logFile = "remote_control.log";
     bool showHelp = false;
@@ -41,19 +48,26 @@ struct AppConfig
             "用法:\n"
             "  RemoteServer.exe    [--config 文件] [--port N] [--secret 密钥]\n"
             "                      [--fps N] [--bitrate N] [--max-width N] [--timeout 毫秒]\n"
-            "                      [--relay 主机:端口 --room 房间]\n"
+            "                      [--relay 主机:端口 --room 房间] [--no-advertise]\n"
+            "                      [--tls --tls-cert 证书 --tls-key 私钥]\n"
+            "                      [--stun 主机:端口]\n"
             "                      [--log-level debug|info|warn|error] [--log-file 路径]\n"
             "  RemoteQtClient.exe  [--config 文件] [--host IP或主机名] [--port N] [--secret 密钥]\n"
             "                      [--relay 主机:端口 --room 房间]\n"
+            "                      [--tls --tls-ca 证书]\n"
             "                      [--timeout 毫秒] [--log-level ...] [--log-file 路径]\n"
             "  RemoteRelay.exe     [--port N]\n"
             "\n"
             "默认 host=127.0.0.1 port=9999 fps=10 bitrate=3000000 timeout=5000。\n"
-            "max-width 0 表示按采集分辨率编码。握手之后的包体用会话密钥加密。\n"
+            "max-width 0 表示按采集分辨率编码。默认会话是共享密钥加 ChaCha20，不是 TLS。\n"
+            "--tls 只用于直连，不能和 --relay 一起用。没写 --tls 时行为与以前相同。\n"
+            "中继默认会带上本机监听地址。观看端连得上就直连，连不上再走转发。\n"
+            "--no-advertise 强制走转发，方便在本机验证一对多。\n"
             "recv_timeout_ms 允许 3000 到 120000，要比 DXGI 等一帧的 1 秒更长。\n"
             "也可以把同样的键写进 config.ini（由 config.example.ini 复制）。\n"
             "命令行会覆盖文件。secret 至少 8 个字符，启动握手用它，不要提交到 git。\n"
-            "跨网时双方都加 --relay 和同一个 --room，中继要放在两边都连得上的机器上。";
+            "跨网时双方都加 --relay 和同一个 --room，中继要放在两边都连得上的机器上。\n"
+            "STUN 和 UPnP 只尝试发现映射，视频仍然走 TCP。";
     }
 
     static std::string missingSecretText()
@@ -214,7 +228,7 @@ private:
         }
 
         key = token.substr(2);
-        if (key == "help" || key == "h")
+        if (key == "help" || key == "h" || key == "no-advertise" || key == "tls")
         {
             value.clear();
             return true;
@@ -336,6 +350,54 @@ private:
             }
             cfg.relayHost = value.substr(0, colon);
             cfg.relayPort = static_cast<unsigned short>(parsed);
+            return true;
+        }
+        if (key == "no-advertise")
+        {
+            cfg.advertiseDirect = false;
+            return true;
+        }
+        if (key == "advertise")
+        {
+            cfg.advertiseDirect = value != "0" && value != "false";
+            return true;
+        }
+        if (key == "tls")
+        {
+            cfg.useTls = value.empty() || (value != "0" && value != "false");
+            return true;
+        }
+        if (key == "tls_cert" || key == "tls-cert")
+        {
+            cfg.tlsCert = value;
+            return true;
+        }
+        if (key == "tls_key" || key == "tls-key")
+        {
+            cfg.tlsKey = value;
+            return true;
+        }
+        if (key == "tls_ca" || key == "tls-ca")
+        {
+            cfg.tlsCa = value;
+            return true;
+        }
+        if (key == "stun")
+        {
+            const auto colon = value.rfind(':');
+            if (colon == std::string::npos || colon == 0)
+            {
+                cfg.stunHost = value;
+                return true;
+            }
+            int parsed = 0;
+            if (!parseInt(value.substr(colon + 1), parsed) || parsed <= 0 || parsed > 65535)
+            {
+                cfg.error = "stun 端口必须在 1 到 65535 之间";
+                return true;
+            }
+            cfg.stunHost = value.substr(0, colon);
+            cfg.stunPort = static_cast<unsigned short>(parsed);
             return true;
         }
         if (key == "log_level" || key == "log-level")

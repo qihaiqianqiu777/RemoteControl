@@ -2,7 +2,10 @@
 #include "bmp_utils.hpp"
 #include "chacha20.hpp"
 #include "config.hpp"
+#include "net_discover.hpp"
 #include "protocol.hpp"
+#include "recent_store.hpp"
+#include "remote_keys.hpp"
 #include "read_exact.hpp"
 #include "stream_crypto.hpp"
 
@@ -11,6 +14,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <sstream>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -370,6 +374,121 @@ void testConfig()
     char *helpArgv[] = {help0, help1};
     const AppConfig help = AppConfig::load(2, helpArgv);
     check(help.showHelp, "help flag", __LINE__);
+
+    char tls0[] = "protocol_test";
+    char tls1[] = "--tls";
+    char tls2[] = "--no-advertise";
+    char tls3[] = "--stun";
+    char tls4[] = "stun.example:3478";
+    char *tlsArgv[] = {tls0, tls1, tls2, tls3, tls4};
+    const AppConfig tls = AppConfig::load(5, tlsArgv);
+    check(tls.error.empty(), "tls flags parse", __LINE__);
+    check(tls.useTls, "tls defaults on when flagged", __LINE__);
+    check(!tls.advertiseDirect, "no-advertise", __LINE__);
+    check(tls.stunHost == "stun.example", "stun host", __LINE__);
+    check(tls.stunPort == 3478, "stun port", __LINE__);
+}
+
+void testDiscoverParsers()
+{
+    uint8_t packet[32] = {};
+    packet[0] = 0x01;
+    packet[1] = 0x01;
+    packet[3] = 12;
+    packet[4] = 0x21;
+    packet[5] = 0x12;
+    packet[6] = 0xA4;
+    packet[7] = 0x42;
+    packet[20] = 0x00;
+    packet[21] = 0x20;
+    packet[23] = 8;
+    packet[25] = 0x01;
+    const uint16_t xport = static_cast<uint16_t>(9999 ^ 0x2112);
+    packet[26] = static_cast<uint8_t>(xport >> 8);
+    packet[27] = static_cast<uint8_t>(xport & 0xFF);
+    const uint32_t xaddr = 0x01020304u ^ 0x2112A442u;
+    packet[28] = static_cast<uint8_t>(xaddr >> 24);
+    packet[29] = static_cast<uint8_t>(xaddr >> 16);
+    packet[30] = static_cast<uint8_t>(xaddr >> 8);
+    packet[31] = static_cast<uint8_t>(xaddr);
+    const auto mapped = NetDiscover::parseStunBindingResponse(packet, sizeof(packet));
+    check(mapped.ok, "stun xor-mapped", __LINE__);
+    check(mapped.ip == "1.2.3.4", "stun ip", __LINE__);
+    check(mapped.port == 9999, "stun port", __LINE__);
+
+    uint8_t bad[4] = {0, 1, 0, 0};
+    check(!NetDiscover::parseStunBindingResponse(bad, sizeof(bad)).ok, "short stun rejected", __LINE__);
+
+    const std::string ssdp = "HTTP/1.1 200 OK\r\nLOCATION: http://192.168.1.1:5000/desc.xml\r\n\r\n";
+    check(NetDiscover::parseSsdpLocation(ssdp) == "http://192.168.1.1:5000/desc.xml", "ssdp location", __LINE__);
+    check(NetDiscover::parseSsdpLocation("HTTP/1.1 200 OK\r\n").empty(), "ssdp missing", __LINE__);
+    check(NetDiscover::parseControlUrl("<controlURL>http://192.168.1.1/ctl</controlURL>") == "http://192.168.1.1/ctl",
+          "control url",
+          __LINE__);
+}
+
+void testKeyMap()
+{
+    const auto comma = resolveRemoteKey(RemoteKey::Comma, 0);
+    const auto less = resolveRemoteKey(RemoteKey::Less, 0);
+    check(comma.kind == RemoteKeyKind::Named && comma.named == RemoteNamedKey::Comma, "comma key", __LINE__);
+    check(less.kind == RemoteKeyKind::Named && less.named == RemoteNamedKey::Comma, "shifted comma is the same key", __LINE__);
+
+    const auto bang = resolveRemoteKey(RemoteKey::Exclam, 0);
+    const auto one = resolveRemoteKey('1', 0);
+    check(bang.kind == RemoteKeyKind::Digit && bang.value == '1' && !bang.numpad, "exclam is digit 1", __LINE__);
+    check(one.kind == RemoteKeyKind::Digit && one.value == '1' && !one.numpad, "digit 1", __LINE__);
+
+    const auto star = resolveRemoteKey(RemoteKey::Asterisk, RemoteKey::KeypadModifier);
+    const auto shifted8 = resolveRemoteKey(RemoteKey::Asterisk, 0);
+    check(star.named == RemoteNamedKey::KpMultiply && star.numpad, "keypad star", __LINE__);
+    check(shifted8.kind == RemoteKeyKind::Digit && shifted8.value == '8', "shift 8 star", __LINE__);
+
+    const auto home = resolveRemoteKey(RemoteKey::Home, RemoteKey::KeypadModifier);
+    check(home.named == RemoteNamedKey::Home, "keypad home stays home", __LINE__);
+    const auto kp5 = resolveRemoteKey('5', RemoteKey::KeypadModifier);
+    check(kp5.kind == RemoteKeyKind::Digit && kp5.numpad && kp5.value == '5', "keypad 5", __LINE__);
+
+    const auto caps = resolveRemoteKey(RemoteKey::CapsLock, 0);
+    check(caps.named == RemoteNamedKey::CapsLock, "caps lock", __LINE__);
+    const auto page = resolveRemoteKey(RemoteKey::PageDown, 0);
+    check(page.named == RemoteNamedKey::PageDown, "page down", __LINE__);
+    const auto f12 = resolveRemoteKey(RemoteKey::F1 + 11, 0);
+    check(f12.named == RemoteNamedKey::F && f12.value == 12, "f12", __LINE__);
+    check(resolveRemoteKey(0x01ffffff, 0).kind == RemoteKeyKind::Unmapped, "unknown key dropped", __LINE__);
+}
+
+void testRecentStore()
+{
+    const std::string path = "protocol_recent_test.txt";
+    std::remove(path.c_str());
+    RecentTarget direct;
+    direct.host = "127.0.0.1";
+    direct.port = 9999;
+    RecentTarget relay;
+    relay.useRelay = true;
+    relay.host = "relay.example";
+    relay.port = 9998;
+    relay.room = "demo room";
+    relay.useTls = false;
+    RecentStore::remember(path, direct);
+    RecentStore::remember(path, relay);
+    RecentStore::remember(path, direct);
+    const auto items = RecentStore::load(path);
+    check(items.size() == 2, "recent deduped", __LINE__);
+    check(!items[0].useRelay && items[0].host == "127.0.0.1", "latest is direct", __LINE__);
+    check(items[1].useRelay && items[1].room == "demo room", "relay kept", __LINE__);
+
+    std::ifstream in(path);
+    std::stringstream buffer;
+    buffer << in.rdbuf();
+    const std::string text = buffer.str();
+    check(text.find("secret") == std::string::npos, "recent file has no secret field", __LINE__);
+    check(text.find("super-secret-value") == std::string::npos, "planted secret absent", __LINE__);
+
+    const auto left = RecentStore::removeAt(path, 0);
+    check(left.size() == 1 && left[0].useRelay, "deleted the first recent row", __LINE__);
+    std::remove(path.c_str());
 }
 
 } // namespace
@@ -384,6 +503,9 @@ int main()
     testReadExact();
     testChaChaAndStream();
     testConfig();
+    testDiscoverParsers();
+    testKeyMap();
+    testRecentStore();
 
     if (g_failed != 0)
     {

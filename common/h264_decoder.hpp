@@ -25,6 +25,7 @@ inline std::string ffmpegDecodeErrorToString(int err)
     return std::string(buffer);
 }
 
+// 解 Annex B。输出是紧凑 BGRA，给 Qt 直接画，不再做一次整帧拷贝才交给界面。
 struct DecoderContextDeleter
 {
     void operator()(AVCodecContext *p) const
