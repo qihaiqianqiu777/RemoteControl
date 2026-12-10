@@ -6,6 +6,8 @@
 #include <string>
 #include <cstdint>
 
+#include "log.hpp"
+
 extern "C"
 {
 #include <libavcodec/avcodec.h>
@@ -72,6 +74,15 @@ struct SwsContextDeleter
     }
 };
 
+struct EncodedPacket
+{
+    std::vector<char> data;
+    int64_t pts = 0;
+    int timeBaseNum = 1;
+    int timeBaseDen = 1;
+    bool keyframe = false;
+};
+
 class H264Encoder
 {
 public:
@@ -97,7 +108,7 @@ public:
 
         if (width <= 0 || height <= 0 || fps <= 0 || bitrate <= 0)
         {
-            std::cout << "invalid encoder params" << std::endl;
+            LogLine(LogLevel::Error) << "invalid encoder params" << std::endl;
             return false;
         }
 
@@ -116,18 +127,18 @@ public:
 
         if (!codec)
         {
-            std::cout << "H264 encoder not found" << std::endl;
+            LogLine(LogLevel::Error) << "H264 encoder not found" << std::endl;
             return false;
         }
 
-        std::cout << "use encoder name: " << codec->name << std::endl;
+        LogLine(LogLevel::Info) << "use encoder name: " << codec->name << std::endl;
 
         // 2. 创建编码器上下文
         codecCtx.reset(avcodec_alloc_context3(codec));
 
         if (!codecCtx)
         {
-            std::cout << "avcodec_alloc_context3 failed" << std::endl;
+            LogLine(LogLevel::Error) << "avcodec_alloc_context3 failed" << std::endl;
             return false;
         }
 
@@ -153,12 +164,29 @@ public:
         // 不使用 B 帧，降低延迟
         codecCtx->max_b_frames = 0;
 
+        // 不设 AV_CODEC_FLAG_GLOBAL_HEADER。
+        // 远程桌面要的是 Annex B：SPS/PPS 跟在关键帧里，新客户端不用另要一份 extradata。
+        codecCtx->flags &= ~AV_CODEC_FLAG_GLOBAL_HEADER;
+
         // libx264 低延迟参数
         if (std::string(codec->name) == "libx264")
         {
-            av_opt_set(codecCtx->priv_data, "preset", "ultrafast", 0);
-            av_opt_set(codecCtx->priv_data, "tune", "zerolatency", 0);
-            av_opt_set(codecCtx->priv_data, "profile", "baseline", 0);
+            const auto setOpt = [&](const char *name, const char *value)
+            {
+                if (av_opt_set(codecCtx->priv_data, name, value, 0) < 0)
+                {
+                    Log::warn(std::string("encoder option failed: ") + name);
+                }
+            };
+            setOpt("preset", "ultrafast");
+            setOpt("tune", "zerolatency");
+            setOpt("profile", "baseline");
+            // 默认已经是 1，写出来避免以后被全局头模式改成 AVCC。
+            setOpt("annexb", "1");
+            // 请求关键帧时打成 IDR，而不是普通 I 帧。
+            setOpt("forced-idr", "1");
+            // 每个 IDR 都带 SPS/PPS，客户端从关键帧重新接入也能解。
+            setOpt("x264-params", "repeat-headers=1");
         }
 
         // 4. 打开编码器
@@ -166,7 +194,7 @@ public:
 
         if (ret < 0)
         {
-            std::cout << "avcodec_open2 failed: "
+            LogLine(LogLevel::Error) << "avcodec_open2 failed: "
                       << ffmpegErrorToString(ret) << std::endl;
             cleanup();
             return false;
@@ -177,7 +205,7 @@ public:
 
         if (!frame)
         {
-            std::cout << "av_frame_alloc failed" << std::endl;
+            LogLine(LogLevel::Error) << "av_frame_alloc failed" << std::endl;
             cleanup();
             return false;
         }
@@ -190,7 +218,7 @@ public:
 
         if (ret < 0)
         {
-            std::cout << "av_frame_get_buffer failed: "
+            LogLine(LogLevel::Error) << "av_frame_get_buffer failed: "
                       << ffmpegErrorToString(ret) << std::endl;
             cleanup();
             return false;
@@ -201,7 +229,7 @@ public:
 
         if (!packet)
         {
-            std::cout << "av_packet_alloc failed" << std::endl;
+            LogLine(LogLevel::Error) << "av_packet_alloc failed" << std::endl;
             cleanup();
             return false;
         }
@@ -224,14 +252,14 @@ public:
 
         if (!swsCtx)
         {
-            std::cout << "sws_getContext failed" << std::endl;
+            LogLine(LogLevel::Error) << "sws_getContext failed" << std::endl;
             cleanup();
             return false;
         }
 
         initialized = true;
 
-        std::cout << "H264Encoder init success: "
+        LogLine(LogLevel::Info) << "H264Encoder init success: "
                   << width << "x" << height
                   << ", fps=" << fps
                   << ", bitrate=" << bitrate
@@ -247,15 +275,20 @@ public:
     //
     // outPackets:
     //   输出编码后的 H.264 数据包
+    void requestKeyframe()
+    {
+        forceIdr = true;
+    }
+
     bool encodeBgraFrame(
         const std::vector<unsigned char> &bgraPixels,
-        std::vector<std::vector<char>> &outPackets)
+        std::vector<EncodedPacket> &outPackets)
     {
         outPackets.clear();
 
         if (!initialized)
         {
-            std::cout << "encoder not initialized" << std::endl;
+            LogLine(LogLevel::Error) << "encoder not initialized" << std::endl;
             return false;
         }
 
@@ -265,7 +298,7 @@ public:
 
         if (bgraPixels.size() < static_cast<size_t>(srcSize))
         {
-            std::cout << "bgraPixels size invalid" << std::endl;
+            LogLine(LogLevel::Error) << "bgraPixels size invalid" << std::endl;
             return false;
         }
 
@@ -274,7 +307,7 @@ public:
 
         if (ret < 0)
         {
-            std::cout << "av_frame_make_writable failed: "
+            LogLine(LogLevel::Error) << "av_frame_make_writable failed: "
                       << ffmpegErrorToString(ret) << std::endl;
             return false;
         }
@@ -298,15 +331,31 @@ public:
             frame->data,
             frame->linesize);
 
-        // 4. 设置帧序号
+        // 4. 设置帧序号。新会话的第一帧强制 IDR，让客户端拿到 SPS/PPS。
         frame->pts = pts++;
+        frame->pict_type = AV_PICTURE_TYPE_NONE;
+#if defined(AV_FRAME_FLAG_KEY)
+        frame->flags &= ~AV_FRAME_FLAG_KEY;
+#else
+        frame->key_frame = 0;
+#endif
+        const bool wantIdr = forceIdr;
+        if (wantIdr)
+        {
+            frame->pict_type = AV_PICTURE_TYPE_I;
+#if defined(AV_FRAME_FLAG_KEY)
+            frame->flags |= AV_FRAME_FLAG_KEY;
+#else
+            frame->key_frame = 1;
+#endif
+        }
 
         // 5. 把原始帧送进编码器
         ret = avcodec_send_frame(codecCtx.get(), frame.get());
 
         if (ret < 0)
         {
-            std::cout << "avcodec_send_frame failed: "
+            LogLine(LogLevel::Error) << "avcodec_send_frame failed: "
                       << ffmpegErrorToString(ret) << std::endl;
             return false;
         }
@@ -323,18 +372,27 @@ public:
 
             if (ret < 0)
             {
-                std::cout << "avcodec_receive_packet failed: "
+                LogLine(LogLevel::Error) << "avcodec_receive_packet failed: "
                           << ffmpegErrorToString(ret) << std::endl;
                 return false;
             }
 
-            std::vector<char> data(
+            EncodedPacket encoded;
+            encoded.data.assign(
                 reinterpret_cast<char *>(packet->data),
                 reinterpret_cast<char *>(packet->data) + packet->size);
-
-            outPackets.push_back(std::move(data));
+            encoded.pts = packet->pts >= 0 ? packet->pts : frame->pts;
+            encoded.timeBaseNum = 1;
+            encoded.timeBaseDen = fps > 0 ? fps : 1;
+            encoded.keyframe = wantIdr || ((packet->flags & AV_PKT_FLAG_KEY) != 0);
+            outPackets.push_back(std::move(encoded));
 
             av_packet_unref(packet.get());
+        }
+
+        if (wantIdr)
+        {
+            forceIdr = false;
         }
 
         return true;
@@ -352,6 +410,7 @@ public:
         height = 0;
         fps = 0;
         pts = 0;
+        forceIdr = true;
         initialized = false;
     }
 
@@ -371,6 +430,7 @@ private:
     int fps = 0;
 
     int64_t pts = 0;
+    bool forceIdr = true;
 
     bool initialized = false;
 };

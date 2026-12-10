@@ -1,23 +1,65 @@
 #include "remote_viewer.h"
 #include "ui_qt_client.h"
-RemoteViewer::RemoteViewer(QWidget *parent)
-    : QWidget(parent), ui(new Ui::RemoteViewer)
+
+#include "auth_session.hpp"
+#include "log.hpp"
+
+#include <QMetaObject>
+
+#include <algorithm>
+#include <utility>
+#include <vector>
+
+namespace
+{
+
+QImage takeFrameImage(DecodedFrame &frame)
+{
+    if (frame.width <= 0 || frame.height <= 0)
+    {
+        return {};
+    }
+
+    const std::size_t expected =
+        static_cast<std::size_t>(frame.width) * static_cast<std::size_t>(frame.height) * 4;
+    if (frame.bgraPixels.size() < expected)
+    {
+        return {};
+    }
+
+    // QImage 这里可以只包一层外部指针，不复制像素。
+    // 以前必须 image.copy()：像素躺在马上销毁的 QByteArray 里，
+    // QPixmap 不能去引用那块已经释放的内存。
+    // 现在把 vector 的所有权交给 QImage 的 cleanup。
+    // 隐式共享跨线程传一次壳，不再为了保活整帧 memcpy。
+    // QPixmap::fromImage 仍会复制一份，那是 QLabel 显示要的。
+    auto *owned = new std::vector<unsigned char>(std::move(frame.bgraPixels));
+    return QImage(
+        owned->data(),
+        frame.width,
+        frame.height,
+        frame.width * 4,
+        QImage::Format_ARGB32,
+        [](void *p)
+        {
+            delete static_cast<std::vector<unsigned char> *>(p);
+        },
+        owned);
+}
+
+} // namespace
+
+RemoteViewer::RemoteViewer(const AppConfig &config, QWidget *parent)
+    : QWidget(parent), ui(new Ui::RemoteViewer), config(config)
 {
     ui->setupUi(this);
 
     setWindowTitle("Remote Desktop Qt Viewer");
     resize(960, 540);
 
-    // imageLabel 是 Designer 里拖出来的
     ui->imageLabel->setAlignment(Qt::AlignCenter);
     ui->imageLabel->setStyleSheet("background-color: black;");
-
-    // infoLabel 也是 Designer 里拖出来的
-    ui->infoLabel->setText(
-        "FPS: 0.0\n"
-        "Frame: 0\n"
-        "Size: 0 KB\n"
-        "Res: 0 x 0");
+    ui->imageLabel->setGeometry(0, 0, width(), height());
 
     ui->infoLabel->setStyleSheet(
         "QLabel {"
@@ -27,29 +69,23 @@ RemoteViewer::RemoteViewer(QWidget *parent)
         "padding: 8px;"
         "border-radius: 6px;"
         "}");
-
-    ui->infoLabel->resize(180, 90);
-
-    // 初始放到右上角
-    ui->infoLabel->move(
-        width() - ui->infoLabel->width() - 12,
-        12);
-
+    ui->infoLabel->resize(260, 130);
+    ui->infoLabel->move(width() - ui->infoLabel->width() - 12, 12);
     ui->infoLabel->raise();
 
     fpsTimer.start();
+    updateInfoLabel();
 
     if (!decoder.init())
     {
-        std::cout << "H264 decoder init failed" << std::endl;
+        Log::error("H264 decoder init failed");
     }
 }
 
 RemoteViewer::~RemoteViewer()
 {
     running = false;
-
-    SocketUtils::closeSocket(serverSock);
+    closeCurrentSocket();
 
     if (recvThread.joinable())
     {
@@ -57,141 +93,344 @@ RemoteViewer::~RemoteViewer()
     }
 }
 
-bool RemoteViewer::connectToServer(const char *ip, unsigned short port)
+void RemoteViewer::start()
 {
-    serverSock = SocketUtils::createTcpSocket();
-
-    if (serverSock == INVALID_SOCKET)
+    if (recvThread.joinable())
     {
-        return false;
+        return;
     }
 
-    if (!SocketUtils::connectToServer(serverSock, ip, port))
-    {
-        serverSock = INVALID_SOCKET;
-        return false;
-    }
-
-    return true;
-}
-
-void RemoteViewer::RecvThread()
-{
     running = true;
-
     recvThread = std::thread([this]()
                              {
+                                 int delayMs = 500;
+                                 const QString target = QString::fromStdString(config.host) + ":" + QString::number(config.port);
+
                                  while (running)
                                  {
-                                     Packet packet;
-
-                                     if (!SocketUtils::recvPacket(serverSock, packet))
+                                     postStatus("连接中 " + target);
+                                     const SessionResult result = connectOnce();
+                                     if (!running)
                                      {
-                                         std::cout << "recv packet failed" << std::endl;
                                          break;
                                      }
 
-                                     if (packet.header.cmd == CMD_SCREEN_FRAME)
+                                     if (result == SessionResult::Connected)
                                      {
-                                         QByteArray imageData(
-                                             packet.body.data(),
-                                             static_cast<int>(packet.body.size())
-                                             );
-
-                                         QMetaObject::invokeMethod(
-                                             this,
-                                             "updateFrame",
-                                             Qt::QueuedConnection,
-                                             Q_ARG(QByteArray, imageData)
-                                             );
+                                         delayMs = 500;
+                                         postStatus("已连接 " + target);
+                                         readUntilDrop();
+                                         closeCurrentSocket();
+                                         if (!running)
+                                         {
+                                             break;
+                                         }
+                                         postStatus("已断开，正在重连");
+                                     }
+                                     else if (result == SessionResult::AuthFailed)
+                                     {
+                                         postStatus("认证失败，正在重连");
+                                         delayMs = std::min(delayMs * 2, 8000);
+                                     }
+                                     else
+                                     {
+                                         postStatus("连接失败，正在重连");
+                                         delayMs = std::min(delayMs * 2, 8000);
                                      }
 
-                                     if(packet.header.cmd==CMD_VIDEO_PACKET){
-                                         std::vector<DecodedFrame> decodedFrames;
-
-    // 把 H.264 数据送进解码器
-    if (!decoder.decodePacket(packet.body, decodedFrames))
-    {
-        std::cout << "decode h264 packet failed" << std::endl;
-        continue;
-    }
-
-    // 一个 packet 可能解出 0 帧或多帧
-    for (const auto& frame : decodedFrames)
-    {
-        QByteArray bgraData(
-            reinterpret_cast<const char*>(frame.bgraPixels.data()),
-            static_cast<int>(frame.bgraPixels.size())
-        );
-
-        // 切回 Qt 主线程更新 UI
-        QMetaObject::invokeMethod(
-            this,
-            "updateVideoFrame",
-            Qt::QueuedConnection,
-            Q_ARG(QByteArray, bgraData),
-            Q_ARG(int, frame.width),
-            Q_ARG(int, frame.height)
-        );
-    }
-                                     }
+                                     sleepInterruptible(delayMs);
                                  }
 
                                  running = false; });
 }
 
-void RemoteViewer::updateFrame(const QByteArray &imageData)
+void RemoteViewer::closeCurrentSocket()
 {
-    QImage image = QImage::fromData(imageData);
+    std::lock_guard<std::mutex> lock(socketMu);
+    SocketUtils::closeSocket(serverSock);
+    serverSock = INVALID_SOCKET;
+}
 
-    if (image.isNull())
+RemoteViewer::SessionResult RemoteViewer::connectOnce()
+{
+    closeCurrentSocket();
+
+    const SOCKET sock = SocketUtils::createTcpSocket();
+    if (sock == INVALID_SOCKET)
     {
-        std::cout << "QImage load failed" << std::endl;
+        return SessionResult::ConnectFailed;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(socketMu);
+        if (!running)
+        {
+            SocketUtils::closeSocket(sock);
+            return SessionResult::ConnectFailed;
+        }
+        serverSock = sock;
+    }
+
+    if (!SocketUtils::connectToServer(sock, config.host.c_str(), config.port))
+    {
+        closeCurrentSocket();
+        return SessionResult::ConnectFailed;
+    }
+
+    SocketUtils::setRecvTimeout(sock, config.recvTimeoutMs);
+    SocketUtils::setSendTimeout(sock, config.recvTimeoutMs);
+
+    if (!AuthSession::authenticateClient(sock, config.secret))
+    {
+        closeCurrentSocket();
+        return SessionResult::AuthFailed;
+    }
+
+    if (!decoder.init())
+    {
+        Log::error("H264 decoder init failed");
+        closeCurrentSocket();
+        return SessionResult::ConnectFailed;
+    }
+
+    streamClockStarted = false;
+    return SessionResult::Connected;
+}
+
+void RemoteViewer::readUntilDrop()
+{
+    SOCKET sock = INVALID_SOCKET;
+    {
+        std::lock_guard<std::mutex> lock(socketMu);
+        sock = serverSock;
+    }
+
+    while (running)
+    {
+        Packet packet;
+        if (sock == INVALID_SOCKET || !SocketUtils::recvPacket(sock, packet))
+        {
+            Log::warn("recv packet failed");
+            break;
+        }
+
+        if (packet.header.cmd == CMD_HEARTBEAT)
+        {
+            continue;
+        }
+
+        if (packet.header.cmd == CMD_SCREEN_FRAME)
+        {
+            QByteArray imageData(
+                packet.body.data(),
+                static_cast<int>(packet.body.size()));
+
+            // 切回 Qt 主线程更新 UI，收包线程不碰控件。
+            QMetaObject::invokeMethod(
+                this,
+                [this, imageData]()
+                {
+                    updateFrame(imageData);
+                },
+                Qt::QueuedConnection);
+            continue;
+        }
+
+        if (packet.header.cmd != CMD_VIDEO_PACKET)
+        {
+            Log::debug("ignore cmd " + std::to_string(packet.header.cmd));
+            continue;
+        }
+
+        VideoPacketMeta meta{};
+        const char *h264 = nullptr;
+        std::size_t h264Len = 0;
+        if (!Protocol::parseVideoBody(packet.body, meta, h264, h264Len))
+        {
+            Log::warn("bad video packet");
+            continue;
+        }
+
+        std::vector<DecodedFrame> decodedFrames;
+        const bool keyframe = (meta.flags & Protocol::kVideoFlagKeyframe) != 0;
+        if (!decoder.decodePacket(h264, h264Len, decodedFrames))
+        {
+            if (!keyframe)
+            {
+                Log::warn("decode h264 packet failed");
+                continue;
+            }
+
+            Log::warn("keyframe decode failed, resetting decoder");
+            if (!decoder.init() || !decoder.decodePacket(h264, h264Len, decodedFrames))
+            {
+                continue;
+            }
+        }
+
+        pace(meta);
+
+        for (DecodedFrame &frame : decodedFrames)
+        {
+            QImage image = takeFrameImage(frame);
+            if (image.isNull())
+            {
+                continue;
+            }
+
+            QMetaObject::invokeMethod(
+                this,
+                [this, image]()
+                {
+                    updateVideoFrame(image);
+                },
+                Qt::QueuedConnection);
+        }
+    }
+}
+
+void RemoteViewer::pace(const VideoPacketMeta &meta)
+{
+    if (!running || meta.time_base_num <= 0 || meta.time_base_den <= 0)
+    {
         return;
     }
 
-    totalFrameCount++;
-    lastFrameSize = imageData.size();
+    const auto now = std::chrono::steady_clock::now();
+    if (!streamClockStarted || meta.pts < streamClockFirstPts)
+    {
+        streamClockStarted = true;
+        streamClockFirstPts = meta.pts;
+        streamClockStart = now;
+        return;
+    }
+
+    const int64_t delta = meta.pts - streamClockFirstPts;
+    const int64_t micros = delta * 1000000LL * meta.time_base_num / meta.time_base_den;
+    const auto target = streamClockStart + std::chrono::microseconds(micros);
+    if (target <= now)
+    {
+        return;
+    }
+
+    const auto frame = std::chrono::microseconds(
+        std::max<int64_t>(1000, 1000000LL * meta.time_base_num / meta.time_base_den));
+    if (target - now > frame)
+    {
+        // 早到超过一帧：重对齐后马上显示，避免网络突发把延迟越堆越高。
+        streamClockStart = now - std::chrono::microseconds(micros);
+        return;
+    }
+
+    const auto deadline = target;
+    while (running && std::chrono::steady_clock::now() < deadline)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+}
+
+void RemoteViewer::postStatus(const QString &status)
+{
+    QMetaObject::invokeMethod(
+        this,
+        [this, status]()
+        {
+            setConnectionStatus(status);
+        },
+        Qt::QueuedConnection);
+}
+
+void RemoteViewer::sleepInterruptible(int milliseconds)
+{
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(milliseconds);
+    while (running && std::chrono::steady_clock::now() < deadline)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+}
+
+void RemoteViewer::updateFrame(const QByteArray &imageData)
+{
+    const QImage image = QImage::fromData(imageData);
+    if (image.isNull())
+    {
+        Log::warn("QImage load failed");
+        return;
+    }
+
     imageWidth = image.width();
     imageHeight = image.height();
+    lastFrame = image;
+    present(image);
+    accountFrame(imageData.size());
+}
 
+void RemoteViewer::updateVideoFrame(QImage image)
+{
+    if (image.isNull())
+    {
+        Log::warn("QImage from BGRA failed");
+        return;
+    }
+
+    imageWidth = image.width();
+    imageHeight = image.height();
+    lastFrame = std::move(image);
+    present(lastFrame);
+    accountFrame(static_cast<int>(lastFrame.sizeInBytes()));
+}
+
+void RemoteViewer::present(const QImage &image)
+{
+    if (image.isNull() || ui == nullptr || ui->imageLabel == nullptr)
+    {
+        return;
+    }
+
+    const QSize target = ui->imageLabel->size();
+    QImage fitted = image;
+    if (target.width() > 1 && target.height() > 1)
+    {
+        fitted = image.scaled(target, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+    }
+
+    ui->imageLabel->setPixmap(QPixmap::fromImage(fitted));
+}
+
+void RemoteViewer::accountFrame(int byteSize)
+{
+    lastFrameSize = byteSize;
+    totalFrameCount++;
     fpsFrameCount++;
 
-    qint64 elapsed = fpsTimer.elapsed();
-
+    const qint64 elapsed = fpsTimer.elapsed();
     if (elapsed >= 1000)
     {
-        currentFps = fpsFrameCount * 1000.0 / elapsed;
+        currentFps = fpsFrameCount * 1000.0 / static_cast<double>(elapsed);
         fpsFrameCount = 0;
         fpsTimer.restart();
     }
 
-    QPixmap pixmap = QPixmap::fromImage(image);
+    updateInfoLabel();
+}
 
-    ui->imageLabel->setPixmap(
-        pixmap.scaled(
-            ui->imageLabel->size(),
-            Qt::KeepAspectRatio,
-            Qt::SmoothTransformation));
-
+void RemoteViewer::setConnectionStatus(QString status)
+{
+    connectionStatus = std::move(status);
     updateInfoLabel();
 }
 
 void RemoteViewer::updateInfoLabel()
 {
-    QString text = QString(
-                       "FPS: %1\n"
-                       "Frame: %2\n"
-                       "Size: %3 KB\n"
-                       "Res: %4 x %5")
-                       .arg(currentFps, 0, 'f', 1)
-                       .arg(totalFrameCount)
-                       .arg(lastFrameSize / 1024)
-                       .arg(imageWidth)
-                       .arg(imageHeight);
+    const QString text = QString("状态: %1\nFPS: %2\nFrame: %3\nSize: %4 KB\nRes: %5 x %6")
+                             .arg(connectionStatus)
+                             .arg(currentFps, 0, 'f', 1)
+                             .arg(totalFrameCount)
+                             .arg(lastFrameSize / 1024)
+                             .arg(imageWidth)
+                             .arg(imageHeight);
 
     ui->infoLabel->setText(text);
-
     ui->infoLabel->raise();
 }
 
@@ -199,70 +438,24 @@ void RemoteViewer::resizeEvent(QResizeEvent *event)
 {
     QWidget::resizeEvent(event);
 
-    if (ui && ui->infoLabel)
+    if (ui == nullptr)
     {
-        ui->infoLabel->move(
-            width() - ui->infoLabel->width() - 12,
-            12);
+        return;
+    }
 
+    if (ui->imageLabel != nullptr)
+    {
+        ui->imageLabel->setGeometry(0, 0, width(), height());
+    }
+
+    if (ui->infoLabel != nullptr)
+    {
+        ui->infoLabel->move(width() - ui->infoLabel->width() - 12, 12);
         ui->infoLabel->raise();
     }
-}
 
-void RemoteViewer::updateVideoFrame(
-    const QByteArray &bgraData,
-    int width,
-    int height)
-{
-    if (bgraData.isEmpty() || width <= 0 || height <= 0)
+    if (!lastFrame.isNull())
     {
-        return;
+        present(lastFrame);
     }
-
-    // 用 BGRA 数据创建 QImage
-    //
-    // 注意：
-    // QImage 这里默认不复制 bgraData 的内存，
-    // 所以后面转 QPixmap 前用 image.copy() 更安全。
-    QImage image(
-        reinterpret_cast<const uchar *>(bgraData.constData()),
-        width,
-        height,
-        width * 4,
-        QImage::Format_ARGB32
-        );
-
-    if (image.isNull())
-    {
-        std::cout << "QImage from BGRA failed" << std::endl;
-        return;
-    }
-
-    // image.copy() 会复制一份图像数据，
-    // 避免 bgraData 生命周期结束后 QPixmap 引用无效内存。
-    QPixmap pixmap = QPixmap::fromImage(image.copy());
-
-    ui->imageLabel->setPixmap(
-        pixmap.scaled(
-            ui->imageLabel->size(),
-            Qt::KeepAspectRatio,
-            Qt::SmoothTransformation));
-
-    imageWidth = width;
-    imageHeight = height;
-    lastFrameSize = bgraData.size();
-    totalFrameCount++;
-
-    fpsFrameCount++;
-
-    qint64 elapsed = fpsTimer.elapsed();
-
-    if (elapsed >= 1000)
-    {
-        currentFps = fpsFrameCount * 1000.0 / elapsed;
-        fpsFrameCount = 0;
-        fpsTimer.restart();
-    }
-
-    updateInfoLabel();
 }

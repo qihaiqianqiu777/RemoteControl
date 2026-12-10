@@ -1,5 +1,21 @@
 #pragma once
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+
+#include "log.hpp"
 #include "protocol.hpp"
+#include "read_exact.hpp"
+
+#include <string>
 
 class SocketUtils
 {
@@ -12,7 +28,7 @@ public:
 
         if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0)
         {
-            std::cout << "WSAStartup failed: " << WSAGetLastError() << std::endl;
+            Log::error("WSAStartup failed: " + std::to_string(WSAGetLastError()));
             return false;
         }
 
@@ -29,13 +45,15 @@ public:
     // 创建 TCP socket
     static SOCKET createTcpSocket()
     {
-        SOCKET sock = socket(AF_INET, SOCK_STREAM, 0);
+        SOCKET sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
 
         if (sock == INVALID_SOCKET)
         {
-            std::cout << "socket failed: " << WSAGetLastError() << std::endl;
+            Log::error("socket failed: " + std::to_string(WSAGetLastError()));
+            return sock;
         }
 
+        setNoDelay(sock);
         return sock;
     }
 
@@ -48,46 +66,104 @@ public:
         }
     }
 
-    // 客户端连接服务器
-    static bool connectToServer(SOCKET sock_server, const char *ip, unsigned short port)
+    static bool setRecvTimeout(SOCKET sock, int timeoutMs)
     {
+        return setTimeout(sock, SO_RCVTIMEO, timeoutMs, "SO_RCVTIMEO");
+    }
 
-        SOCKADDR_IN server_addr{};
-        server_addr.sin_family = AF_INET;
-        server_addr.sin_port = htons(port);
-        server_addr.sin_addr.s_addr = inet_addr(ip);
+    static bool setSendTimeout(SOCKET sock, int timeoutMs)
+    {
+        return setTimeout(sock, SO_SNDTIMEO, timeoutMs, "SO_SNDTIMEO");
+    }
 
-        if (connect(sock_server, reinterpret_cast<sockaddr *>(&server_addr), sizeof(server_addr)) == SOCKET_ERROR)
+    // Windows 的 SO_RCVTIMEO / SO_SNDTIMEO 是毫秒，不是 timeval。
+    static bool setTimeout(SOCKET sock, int option, int timeoutMs, const char *name)
+    {
+        if (timeoutMs <= 0)
         {
-            std::cout << "connect failed: " << WSAGetLastError() << std::endl;
-            SocketUtils::closeSocket(sock_server);
-            sock_server = INVALID_SOCKET;
+            Log::warn(std::string(name) + " ignored non-positive timeout");
             return false;
         }
-        std::cout << "connect success" << std::endl;
+
+        const DWORD timeout = static_cast<DWORD>(timeoutMs);
+        if (setsockopt(sock, SOL_SOCKET, option, reinterpret_cast<const char *>(&timeout), sizeof(timeout)) == SOCKET_ERROR)
+        {
+            Log::warn(std::string(name) + " failed: " + std::to_string(WSAGetLastError()));
+            return false;
+        }
         return true;
     }
 
-    // 服务端绑定端口并监听
-    static bool bindAndListen(SOCKET listenSock, unsigned short port)
+    static void setNoDelay(SOCKET sock)
     {
-        SOCKADDR_IN addr{};
-        addr.sin_family = AF_INET;         // IPv4
-        addr.sin_port = htons(port);       // 绑定端口，转为网络字节序
-        addr.sin_addr.s_addr = INADDR_ANY; // 监听ip
-
-        // 绑定IP+端口
-        if (bind(listenSock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == SOCKET_ERROR)
+        BOOL yes = TRUE;
+        if (setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char *>(&yes), sizeof(yes)) == SOCKET_ERROR)
         {
-            std::cout << "bind failed: " << WSAGetLastError() << std::endl;
+            Log::warn("TCP_NODELAY failed: " + std::to_string(WSAGetLastError()));
+        }
+    }
+
+    // 客户端连接服务器。ip 可以是 IPv4，也可以是主机名。
+    // 失败时不关闭 sock，方便调用方在另一条线程里统一关闭。
+    static bool connectToServer(SOCKET sock, const char *ip, unsigned short port)
+    {
+        if (ip == nullptr || ip[0] == '\0')
+        {
+            Log::error("connect failed: empty host");
             return false;
         }
 
-        // listen(SOCKET s, int backlog)
-        //  监听 s,  等待队列长度 backlog
-        if (listen(listenSock, 1) == SOCKET_ERROR)
+        addrinfo hints{};
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_STREAM;
+        hints.ai_protocol = IPPROTO_TCP;
+
+        addrinfo *result = nullptr;
+        const int gai = getaddrinfo(ip, nullptr, &hints, &result);
+        if (gai != 0 || result == nullptr)
         {
-            std::cout << "listen failed: " << WSAGetLastError() << std::endl;
+            Log::error(std::string("resolve host failed: ") + (ip == nullptr ? "" : ip));
+            return false;
+        }
+
+        SOCKADDR_IN serverAddr{};
+        serverAddr = *reinterpret_cast<SOCKADDR_IN *>(result->ai_addr);
+        serverAddr.sin_port = htons(port);
+        freeaddrinfo(result);
+
+        if (connect(sock, reinterpret_cast<sockaddr *>(&serverAddr), sizeof(serverAddr)) == SOCKET_ERROR)
+        {
+            Log::error("connect failed: " + std::to_string(WSAGetLastError()));
+            return false;
+        }
+
+        Log::info(std::string("connect success ") + ip + ":" + std::to_string(port));
+        return true;
+    }
+
+    // 服务端绑定端口并监听。
+    static bool bindAndListen(SOCKET listenSock, unsigned short port, int backlog = 8)
+    {
+        BOOL reuse = TRUE;
+        if (setsockopt(listenSock, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char *>(&reuse), sizeof(reuse)) == SOCKET_ERROR)
+        {
+            Log::warn("SO_REUSEADDR failed: " + std::to_string(WSAGetLastError()));
+        }
+
+        SOCKADDR_IN addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(port);
+        addr.sin_addr.s_addr = INADDR_ANY;
+
+        if (bind(listenSock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == SOCKET_ERROR)
+        {
+            Log::error("bind failed: " + std::to_string(WSAGetLastError()));
+            return false;
+        }
+
+        if (listen(listenSock, backlog) == SOCKET_ERROR)
+        {
+            Log::error("listen failed: " + std::to_string(WSAGetLastError()));
             return false;
         }
         return true;
@@ -95,78 +171,90 @@ public:
 
     static SOCKET acceptClient(SOCKET listenSock)
     {
-        SOCKADDR_IN client_addr{};
-        int client_addr_len = sizeof(client_addr);
+        SOCKADDR_IN clientAddr{};
+        int clientAddrLen = sizeof(clientAddr);
 
         SOCKET clientSock = accept(
             listenSock,
-            reinterpret_cast<sockaddr *>(&client_addr),
-            &client_addr_len);
+            reinterpret_cast<sockaddr *>(&clientAddr),
+            &clientAddrLen);
 
         if (clientSock == INVALID_SOCKET)
         {
-            std::cout << "accept failed: " << WSAGetLastError() << std::endl;
-        }
-        else
-        {
-            std::cout << "client connected" << std::endl;
+            Log::error("accept failed: " + std::to_string(WSAGetLastError()));
+            return clientSock;
         }
 
+        char ipText[INET_ADDRSTRLEN] = {};
+        inet_ntop(AF_INET, &clientAddr.sin_addr, ipText, sizeof(ipText));
+        Log::info(std::string("client connected from ") + ipText);
+        setNoDelay(clientSock);
         return clientSock;
     }
 
-    // ===============================
-    // recvAll
-    // ===============================
     // recv() 不保证一次收到完整数据。
-    // 所以这里循环接收，直到 len 个字节全部收到。
+    // 循环本身在 readExact 里，超时和断开在这里区分开。
     static bool recvAll(SOCKET sock, char *buffer, int len)
     {
-        int received = 0;
-        while (received < len)
-        {
-            int ret = recv(sock, buffer + received, len - received, 0);
-            if (ret == 0)
+        const IoStatus status = readExact(
+            [&](char *dst, int want, int &n) -> IoStatus
             {
-                std::cout << "client disconnected" << std::endl;
-                return false;
-            }
+                const int ret = recv(sock, dst, want, 0);
+                if (ret == 0)
+                {
+                    Log::info("peer disconnected");
+                    return IoStatus::Closed;
+                }
+                if (ret == SOCKET_ERROR)
+                {
+                    const int err = WSAGetLastError();
+                    if (err == WSAETIMEDOUT)
+                    {
+                        Log::warn("recv timeout");
+                        return IoStatus::Timeout;
+                    }
+                    Log::error("recv failed: " + std::to_string(err));
+                    return IoStatus::Error;
+                }
+                n = ret;
+                return IoStatus::Ok;
+            },
+            buffer,
+            len);
 
-            if (ret == SOCKET_ERROR)
-            {
-                std::cout << "client failed:" << WSAGetLastError() << std::endl;
-                return false;
-            }
-            received += ret;
-        }
-        return true;
+        return status == IoStatus::Ok;
     }
 
     // 接收一个协议包
     // return : 成功 true, 失败 false;
-    static bool recvPacket(SOCKET socket_client, Packet &packet)
+    static bool recvPacket(SOCKET socketClient, Packet &packet)
     {
         PacketHeader header{};
-        if (!recvAll(socket_client, reinterpret_cast<char *>(&header), sizeof(PacketHeader)))
+        if (!recvAll(socketClient, reinterpret_cast<char *>(&header), sizeof(PacketHeader)))
         {
             return false;
         }
 
-        if (header.magic != 0x55AA77CC)
+        if (header.magic != Protocol::MAGIC)
         {
-            std::cout << "invalid packet" << std::endl;
+            Log::warn("invalid packet magic");
             return false;
         }
-        if (header.body_len < 0 || header.body_len > 1024 * 1024 * 40)
+        if (header.body_len < 0 || header.body_len > Protocol::kMaxBodyLen)
         {
-            std::cout << "invalid body_len: " << header.body_len << std::endl;
+            Log::warn("invalid body_len: " + std::to_string(header.body_len));
             return false;
         }
 
         packet.header = header;
-        packet.body.resize(header.body_len);
+        packet.body.resize(static_cast<std::size_t>(header.body_len));
 
-        if (!recvAll(socket_client, packet.body.data(), header.body_len))
+        if (header.body_len == 0)
+        {
+            return true;
+        }
+
+        if (!recvAll(socketClient, packet.body.data(), header.body_len))
         {
             return false;
         }
@@ -174,9 +262,6 @@ public:
         return true;
     }
 
-    // ===============================
-    // sendAll
-    // ===============================
     // send() 不保证一次把所有数据发出去。
     // 所以这里循环发送，直到 len 个字节全部发完。
     static bool sendAll(SOCKET sock, const char *data, int len)
@@ -185,11 +270,25 @@ public:
 
         while (sent < len)
         {
-            int ret = send(sock, data + sent, len - sent, 0);
+            const int ret = send(sock, data + sent, len - sent, 0);
 
             if (ret == SOCKET_ERROR)
             {
-                std::cout << "send failed: " << WSAGetLastError() << std::endl;
+                const int err = WSAGetLastError();
+                if (err == WSAETIMEDOUT)
+                {
+                    Log::warn("send timeout");
+                }
+                else
+                {
+                    Log::error("send failed: " + std::to_string(err));
+                }
+                return false;
+            }
+
+            if (ret == 0)
+            {
+                Log::error("send returned 0");
                 return false;
             }
 
@@ -203,7 +302,7 @@ public:
     // return: 成功 true, 失败 false
     static bool sendPacket(SOCKET sock, int cmd, const std::vector<char> &body)
     {
-        std::vector<char> packet = Protocol::makePacket(cmd, body);
+        const std::vector<char> packet = Protocol::makePacket(cmd, body);
 
         return sendAll(
             sock,

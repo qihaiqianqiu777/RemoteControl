@@ -1,4 +1,6 @@
 #pragma once
+#include "log.hpp"
+
 #include <vector>
 #include <fstream>
 #include <iostream>
@@ -13,7 +15,7 @@ public:
         std::ifstream file(filename, std::ios::binary);
         if (!file)
         {
-            std::cout << "open file failed: " << filename << std::endl;
+            Log::error(std::string("open file failed: ") + filename);
             return false;
         }
         // 移动到文件末尾，获取文件大小
@@ -24,7 +26,7 @@ public:
 
         if (size <= 0)
         {
-            std::cout << "file empty: " << filename << std::endl;
+            Log::error(std::string("file empty: ") + filename);
             return false;
         }
 
@@ -33,7 +35,7 @@ public:
         // 读取文件
         if (!file.read(data.data(), size))
         {
-            std::cout << "read file failed: " << filename << std::endl;
+            Log::error(std::string("read file failed: ") + filename);
             return false;
         }
         return true;
@@ -46,7 +48,7 @@ public:
 
         if (!file)
         {
-            std::cout << "creat file failed: " << filename << std::endl;
+            Log::error(std::string("creat file failed: ") + filename);
             return false;
         }
 

@@ -1,26 +1,38 @@
 #pragma once
 
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+
 #include <QWidget>
 #include <QLabel>
 #include <QImage>
 #include <QPixmap>
-#include <QVBoxLayout>
 #include <QByteArray>
-#include <QMetaObject>
+#include <QString>
 #include <QElapsedTimer>
 #include <QResizeEvent>
 
-#include <thread>
 #include <atomic>
-#include <iostream>
+#include <chrono>
+#include <mutex>
+#include <string>
+#include <thread>
 
+#include "config.hpp"
 #include "h264_decoder.hpp"
+#include "protocol.hpp"
 #include "socket_utils.hpp"
 
-QT_BEGIN_INCLUDE_NAMESPACE
+QT_BEGIN_NAMESPACE
 namespace Ui
 {
-    class RemoteViewer;
+class RemoteViewer;
 }
 QT_END_NAMESPACE
 
@@ -29,41 +41,56 @@ class RemoteViewer : public QWidget
     Q_OBJECT
 
 public:
-    explicit RemoteViewer(QWidget *parent = nullptr);
-    ~RemoteViewer();
+    explicit RemoteViewer(const AppConfig &config, QWidget *parent = nullptr);
+    ~RemoteViewer() override;
 
-    void RecvThread();
-
-    bool connectToServer(const char *ip, unsigned short port);
+    void start();
 
 private slots:
     void updateFrame(const QByteArray &imageData);
-
-    void updateVideoFrame(const QByteArray &bgraData, int width, int height);
+    void updateVideoFrame(QImage image);
+    void setConnectionStatus(QString status);
 
 private:
-    // 更新右上角信息显示
+    enum class SessionResult
+    {
+        Connected,
+        ConnectFailed,
+        AuthFailed
+    };
+
     void updateInfoLabel();
-
-    // 窗口大小变化时，重新调整右上角信息框位置
     void resizeEvent(QResizeEvent *event) override;
+    void present(const QImage &image);
+    void accountFrame(int byteSize);
+    void postStatus(const QString &status);
+    void sleepInterruptible(int milliseconds);
+    void closeCurrentSocket();
+    void pace(const VideoPacketMeta &meta);
+    SessionResult connectOnce();
+    void readUntilDrop();
 
-private:
-    std::unique_ptr<Ui ::RemoteViewer> ui;
+    std::unique_ptr<Ui::RemoteViewer> ui;
+    AppConfig config;
+    std::mutex socketMu;
     SOCKET serverSock = INVALID_SOCKET;
 
     std::thread recvThread;
-    std::atomic<bool> running = false;
+    std::atomic<bool> running{false};
     H264Decoder decoder;
 
-    // FPS 统计
     QElapsedTimer fpsTimer;
     int fpsFrameCount = 0;
     double currentFps = 0.0;
 
-    // 显示信息
     long long totalFrameCount = 0;
     int lastFrameSize = 0;
     int imageWidth = 0;
     int imageHeight = 0;
+    QString connectionStatus = "未连接";
+    QImage lastFrame;
+
+    bool streamClockStarted = false;
+    int64_t streamClockFirstPts = 0;
+    std::chrono::steady_clock::time_point streamClockStart{};
 };
