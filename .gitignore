@@ -20,3 +20,14 @@ build/
 *.swp
 *.tmp
 *.bak
+
+# 调试截图，不要再提交
+*.bmp
+
+# 本机配置，里面有共享密钥
+config.ini
+
+# Qt Creator 用户配置，含本机路径
+CMakeLists.txt.user
+*.user
+CMakeLists.txt.user.*
