@@ -15,6 +15,7 @@
 #include <cerrno>
 #include <csignal>
 #include <cstring>
+#include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -37,6 +38,10 @@ using SOCKET = int;
 #include "protocol.hpp"
 #include "read_exact.hpp"
 #include "stream_crypto.hpp"
+
+#ifdef REMOTE_HAS_OPENSSL
+#include "tls_io.hpp"
+#endif
 
 #include <string>
 
@@ -87,6 +92,12 @@ public:
     {
         if (sock != INVALID_SOCKET)
         {
+#ifdef REMOTE_HAS_OPENSSL
+            if (TlsIo::has(sock))
+            {
+                TlsIo::close(sock);
+            }
+#endif
 #if defined(_WIN32)
             closesocket(sock);
 #else
@@ -108,9 +119,9 @@ public:
     // Windows 的超时是毫秒 DWORD。Linux 是 timeval。
     static bool setTimeout(SOCKET sock, int option, int timeoutMs, const char *name)
     {
-        if (timeoutMs <= 0)
+        if (timeoutMs < 0)
         {
-            Log::warn(std::string(name) + " ignored non-positive timeout");
+            Log::warn(std::string(name) + " ignored negative timeout");
             return false;
         }
 
@@ -258,7 +269,7 @@ public:
         const IoStatus status = readExact(
             [&](char *dst, int want, int &n) -> IoStatus
             {
-                const int ret = recv(sock, dst, want, 0);
+                const int ret = transportRecv(sock, dst, want);
                 if (ret == 0)
                 {
                     Log::info("peer disconnected");
@@ -341,7 +352,7 @@ public:
 #else
             const int flags = MSG_NOSIGNAL;
 #endif
-            const int ret = send(sock, data + sent, len - sent, flags);
+            const int ret = transportSend(sock, data + sent, len - sent, flags);
 
             if (ret == SOCKET_ERROR)
             {
@@ -382,7 +393,109 @@ public:
             static_cast<int>(packet.size()));
     }
 
+    // 非阻塞 connect，超时返回 false 并关闭尝试。给中继下发的直连候选用。
+    static bool connectWithTimeout(SOCKET sock, const char *ip, unsigned short port, int timeoutMs)
+    {
+        if (ip == nullptr || ip[0] == '\0' || timeoutMs <= 0)
+        {
+            return false;
+        }
+#if defined(_WIN32)
+        u_long mode = 1;
+        ioctlsocket(sock, FIONBIO, &mode);
+#else
+        const int flags = fcntl(sock, F_GETFL, 0);
+        fcntl(sock, F_SETFL, flags | O_NONBLOCK);
+#endif
+        addrinfo hints{};
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_STREAM;
+        addrinfo *result = nullptr;
+        if (getaddrinfo(ip, nullptr, &hints, &result) != 0 || result == nullptr)
+        {
+            return false;
+        }
+        sockaddr_in address{};
+        address = *reinterpret_cast<sockaddr_in *>(result->ai_addr);
+        address.sin_port = htons(port);
+        freeaddrinfo(result);
+#if defined(_WIN32)
+        const int addrLen = static_cast<int>(sizeof(address));
+#else
+        const socklen_t addrLen = sizeof(address);
+#endif
+        const int rc = connect(sock, reinterpret_cast<sockaddr *>(&address), addrLen);
+        if (rc == 0)
+        {
+#if defined(_WIN32)
+            mode = 0;
+            ioctlsocket(sock, FIONBIO, &mode);
+#else
+            fcntl(sock, F_SETFL, flags);
+#endif
+            return true;
+        }
+#if defined(_WIN32)
+        fd_set fds;
+        FD_ZERO(&fds);
+        FD_SET(sock, &fds);
+        timeval tv{};
+        tv.tv_sec = timeoutMs / 1000;
+        tv.tv_usec = (timeoutMs % 1000) * 1000;
+        const int ready = select(0, nullptr, &fds, nullptr, &tv);
+#else
+        fd_set fds;
+        FD_ZERO(&fds);
+        FD_SET(sock, &fds);
+        timeval tv{};
+        tv.tv_sec = timeoutMs / 1000;
+        tv.tv_usec = (timeoutMs % 1000) * 1000;
+        const int ready = select(static_cast<int>(sock) + 1, nullptr, &fds, nullptr, &tv);
+#endif
+#if defined(_WIN32)
+        mode = 0;
+        ioctlsocket(sock, FIONBIO, &mode);
+#else
+        fcntl(sock, F_SETFL, flags);
+#endif
+        if (ready <= 0)
+        {
+            return false;
+        }
+        int soError = 0;
+#if defined(_WIN32)
+        int soLen = sizeof(soError);
+#else
+        socklen_t soLen = sizeof(soError);
+#endif
+        getsockopt(sock, SOL_SOCKET, SO_ERROR, reinterpret_cast<char *>(&soError), &soLen);
+        return soError == 0;
+    }
+
 private:
+    static int transportRecv(SOCKET sock, char *dst, int want)
+    {
+#ifdef REMOTE_HAS_OPENSSL
+        if (TlsIo::has(sock))
+        {
+            return TlsIo::read(sock, dst, want);
+        }
+#endif
+        return recv(sock, dst, want, 0);
+    }
+
+    static int transportSend(SOCKET sock, const char *data, int len, int flags)
+    {
+#ifdef REMOTE_HAS_OPENSSL
+        (void)flags;
+        if (TlsIo::has(sock))
+        {
+            return TlsIo::write(sock, data, len);
+        }
+#endif
+        return send(sock, data, len, flags);
+    }
+
     static int lastSocketError()
     {
 #if defined(_WIN32)

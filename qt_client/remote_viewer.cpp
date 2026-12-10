@@ -7,6 +7,7 @@
 #include <QMetaObject>
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <utility>
 #include <vector>
@@ -204,9 +205,80 @@ RemoteViewer::SessionResult RemoteViewer::connectOnce()
             closeCurrentSocket();
             return SessionResult::ConnectFailed;
         }
+
+        Packet candidate;
+        if (!SocketUtils::recvPacket(sock, candidate) || candidate.header.cmd != CMD_RELAY_CANDIDATE || candidate.body.size() < 4)
+        {
+            Log::warn("relay candidate missing");
+            closeCurrentSocket();
+            return SessionResult::ConnectFailed;
+        }
+
+        std::string address(candidate.body.begin() + 4, candidate.body.end());
+        bool switched = false;
+        const auto colon = address.rfind(':');
+        if (!address.empty() && colon != std::string::npos && colon > 0)
+        {
+            int parsedPort = 0;
+            char *end = nullptr;
+            const long portValue = std::strtol(address.c_str() + colon + 1, &end, 10);
+            if (end != address.c_str() + colon + 1 && end != nullptr && *end == '\0' && portValue > 0 && portValue <= 65535)
+            {
+                parsedPort = static_cast<int>(portValue);
+            }
+            const std::string ip = address.substr(0, colon);
+            if (parsedPort > 0)
+            {
+                const SOCKET direct = SocketUtils::createTcpSocket();
+                if (direct != INVALID_SOCKET &&
+                    SocketUtils::connectWithTimeout(direct, ip.c_str(), static_cast<unsigned short>(parsedPort), 800))
+                {
+                    SocketUtils::sendPacket(sock, CMD_RELAY_CANCEL, {});
+                    std::lock_guard<std::mutex> lock(socketMu);
+                    SocketUtils::closeSocket(sock);
+                    serverSock = direct;
+                    switched = true;
+                    Log::info("relay candidate reachable, using direct " + address);
+                }
+                else
+                {
+                    SocketUtils::closeSocket(direct);
+                }
+            }
+        }
+
+        SOCKET active = INVALID_SOCKET;
+        {
+            std::lock_guard<std::mutex> lock(socketMu);
+            active = serverSock;
+        }
+        if (!switched)
+        {
+            if (!SocketUtils::sendPacket(active, CMD_RELAY_PROCEED, {}))
+            {
+                closeCurrentSocket();
+                return SessionResult::ConnectFailed;
+            }
+            Log::info("using relay forward");
+        }
+        SocketUtils::setRecvTimeout(active, config.recvTimeoutMs);
+        SocketUtils::setSendTimeout(active, config.recvTimeoutMs);
     }
 
-    if (!AuthSession::authenticateClient(sock, config.secret, crypto))
+    SOCKET sessionSock = INVALID_SOCKET;
+    {
+        std::lock_guard<std::mutex> lock(socketMu);
+        sessionSock = serverSock;
+    }
+#ifdef REMOTE_HAS_OPENSSL
+    if (config.useTls && !TlsIo::connect(sessionSock))
+    {
+        closeCurrentSocket();
+        return SessionResult::ConnectFailed;
+    }
+#endif
+
+    if (!AuthSession::authenticateClient(sessionSock, config.secret, crypto))
     {
         closeCurrentSocket();
         return SessionResult::AuthFailed;

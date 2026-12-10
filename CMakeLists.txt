@@ -29,6 +29,12 @@ enable_testing()
 add_test(NAME protocol_tests COMMAND protocol_tests)
 
 find_package(Threads REQUIRED)
+find_package(OpenSSL)
+if (OpenSSL_FOUND)
+    message(STATUS "OpenSSL ${OPENSSL_VERSION}: --tls is available, default remains ChaCha20")
+else()
+    message(STATUS "OpenSSL not found: --tls will report that this build cannot use it")
+endif()
 
 if (WIN32)
     set(REMOTE_SOCKET_LIBS ws2_32)
@@ -108,6 +114,10 @@ target_link_libraries(RemoteServer
 )
 
 remote_link_ffmpeg(RemoteServer)
+if (OpenSSL_FOUND)
+    target_compile_definitions(RemoteServer PRIVATE REMOTE_HAS_OPENSSL)
+    target_link_libraries(RemoteServer PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+endif()
 
 # ==============================
 # Qt 客户端
@@ -133,6 +143,10 @@ target_link_libraries(RemoteQtClient
 )
 
 remote_link_ffmpeg(RemoteQtClient)
+if (OpenSSL_FOUND)
+    target_compile_definitions(RemoteQtClient PRIVATE REMOTE_HAS_OPENSSL)
+    target_link_libraries(RemoteQtClient PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+endif()
 
 # ==============================
 # 采集探针，不参与正常远程桌面流程。Linux 上会多链 XTest，探针本身不注入输入。

@@ -26,14 +26,15 @@
 * 观看端用鼠标和键盘操作被控端。Windows 用 SendInput，Linux 用 XTest。在画面上点击、移动会映射到采集分辨率
 * `--max-width` 在编码前缩小画面。发送变慢时服务端会自动把码率往下调，顺畅后再升回去
 * 直连时可以同时看的客户端不止一个，大家收同一路编码。新客户端接入时会要一个关键帧
-* `RemoteRelay`：双方都主动连到一台都能访问的中继，按房间名配对。中继只转发字节，不保存密钥
+* `RemoteRelay`：双方都主动连到一台都能访问的中继。一个房间一个主机，可以同时转发给多个观看端。每个观看端单独握手、单独加密。中继只转发字节，不保存密钥
+* 可选的证书 TLS（`--tls`）。默认关闭。不写这个参数时，仍然是共享密钥握手加 ChaCha20。TLS 只包直连，不包中继
+* 启动时向 STUN 服务器发一条 UDP Binding，把这次查询自己看到的映射写进日志，并组播 SSDP 找 UPnP 网关。这不是 TCP 监听端口的映射
 
 还没做：
 
-* 纯 Wayland 采集。没有 X11 / XWayland 时抓不到屏幕，也没有 PipeWire / xdg-desktop-portal
-* 自动 NAT 穿透（STUN、ICE、UPnP）。没有一台双方都连得上的中继时，两个内网机器还是连不上
-* 一个中继房间同时转发给多个观看端。中继现在是一个房间一对主机和观看端
-* 用证书的 TLS。现在是共享密钥派生的 ChaCha20，不是 PKI
+* 纯 Wayland 采集（PipeWire / xdg-desktop-portal）。开发时的环境只有 X11 会话，没有 Wayland 合成器、PipeWire 和 xdg-desktop-portal，所以没有加没跑过的采集后端。没有 X11 / XWayland 时仍然抓不到屏幕
+* 自动把两个内网打通。没有 ICE 连通性检查，发现 IGD 之后也不会发 `AddPortMapping`。这里没有第二张网，也没有家用网关，所以不能声称跨 NAT 已经可用。视频仍是 TCP。两边要能连上中继，或者观看端能连上主机公布的直连地址
+* 用 TLS 包住中继。中继要看明文包头才能按房间转发，所以 `--tls` 和 `--relay` 不能一起用
 
 ---
 
@@ -64,7 +65,9 @@ RemoteControl
 │   ├── chacha20.hpp           # 握手之后的 ChaCha20
 │   ├── stream_crypto.hpp      # 包体密封：计数器、密文、HMAC
 │   ├── remote_keys.hpp        # 和 Qt::Key 对齐的键值，服务端不链接 Qt
-│   ├── socket_utils.hpp       # TCP 连接、收发、超时
+│   ├── socket_utils.hpp       # TCP 连接、收发、超时。开了 TLS 时走 OpenSSL
+│   ├── tls_io.hpp             # 可选的证书 TLS。CMake 找到 OpenSSL 才编进来
+│   ├── net_discover.hpp       # 本机 IPv4、STUN Binding、SSDP 发现
 │   ├── read_exact.hpp         # 循环读满指定字节
 │   ├── config.hpp             # config.ini 和命令行
 │   ├── log.hpp                # 分级日志，带时间戳，可写文件
@@ -89,7 +92,7 @@ RemoteControl
 │   └── qt_client.ui
 │
 ├── relay
-│   └── relay_main.cpp         # RemoteRelay，房间配对后双向转发
+│   └── relay_main.cpp         # RemoteRelay。一个主机，多路观看端，每路单独转发
 │
 ├── tools
 │   └── capture_text.cpp       # 实验探针 CaptureProbe，只存一张 bmp，不参与传输
@@ -137,7 +140,11 @@ enum Cmd
     CMD_HEARTBEAT      = 110,
     CMD_STREAM_INFO    = 120, // 采集宽高和编码宽高，各一个 int32
     CMD_SET_BITRATE    = 130, // 观看端请求新码率，int32。Qt 界面没有按钮，服务端认这个包
-    CMD_RELAY_HELLO    = 140, // 角色字节加房间名。中继吃掉这一包，后面的字节原样转发
+    CMD_RELAY_HELLO    = 140, // 角色字节加房间名。1 主机控制，2 观看端，3 主机数据
+    CMD_RELAY_ATTACH   = 141, // 中继通知主机：会话号，以及可选的直连地址
+    CMD_RELAY_CANDIDATE= 142, // 中继告诉观看端：可以先试的 主机:端口
+    CMD_RELAY_CANCEL   = 143, // 观看端直连成功，这一路不用转发
+    CMD_RELAY_PROCEED  = 144, // 观看端继续走中继转发
     CMD_SCREEN_FRAME   = 200, // 早期 BMP，主路径不再发
     CMD_VIDEO_PACKET   = 210, // VideoPacketMeta + Annex B
     CMD_MOUSE_MOVE     = 300, // 两个 int32：采集画面里的 x、y
@@ -194,7 +201,7 @@ struct VideoPacketMeta
 没有至少 8 字符的密钥就退出
     ↓
 直连：监听 0.0.0.0:端口并 accept
-中继：连到 --relay，发出 CMD_RELAY_HELLO
+中继：观看端连上中继，先收 CMD_RELAY_CANDIDATE。直连成功就发 CMD_RELAY_CANCEL，否则发 CMD_RELAY_PROCEED，然后才是上面的握手。主机另外留着一条控制连接。
     ↓
 握手失败就关掉这一路
     ↓
@@ -271,7 +278,8 @@ cd C:\dev\vcpkg
 sudo apt install build-essential cmake pkg-config \
   qt6-base-dev \
   libavcodec-dev libavutil-dev libswscale-dev libx264-dev \
-  libx11-dev libxext-dev libxrandr-dev libxfixes-dev libxtst-dev
+  libx11-dev libxext-dev libxrandr-dev libxfixes-dev libxtst-dev \
+  libssl-dev
 ```
 
 ```bash
@@ -302,8 +310,13 @@ copy config.example.ini config.ini
 | `secret` | 共享密钥，至少 8 个字符 |
 | `fps` / `bitrate` | 编码帧率和码率上限 |
 | `max_width` | `0` 表示按采集分辨率编码。大于屏幕宽度时无效；更小则先缩小到不超过这个宽度 |
-| `relay` | `主机:端口`。填了就不再直连，双方都连这台中继 |
-| `room` | 和 `relay` 一起用。一个房间同时只配对一个主机和一个观看端 |
+| `relay` | `主机:端口`。填了就先连中继。直连地址仍然可以公布 |
+| `room` | 和 `relay` 一起用。一个房间一个主机，观看端可以有多个 |
+| `advertise` | `1`（默认）附带本机 `IP:端口`。`0` 或命令行 `--no-advertise` 强制走转发 |
+| `tls` | `0`（默认）关闭。`1` 或 `--tls` 在直连上包一层证书 TLS。不能和 `relay` 一起开 |
+| `tls_cert` / `tls_key` | 服务端 PEM 证书和私钥。只有 `tls` 打开时才要 |
+| `tls_ca` | 客户端用来校验服务端的 CA。自签时就是服务端那张证书 |
+| `stun` | `主机:端口`，默认 `stun.l.google.com:19302`。只查询，不改变传输 |
 | `recv_timeout_ms` | 收包超时，3000 到 120000，默认 5000 |
 | `log_level` / `log_file` | 日志级别和文件 |
 
@@ -386,7 +399,21 @@ cmake --build build --config Debug --target protocol_tests
 ./build/RemoteQtClient --secret your-shared-secret --relay 中继主机:9999 --room demo
 ```
 
-中继不代替打洞。它只是一个你自己放在公网或跳板上的 TCP 转发。一个房间同时只接一个主机和一个观看端。
+可以再开一个观看端，用同一个 `--room`。每个观看端单独握手。中继不代替打洞，只转发字节。
+
+主机默认会把自己的监听地址告诉中继。观看端连得上这个地址就改走直连，连不上再让中继转发。要在本机专门验证转发时加上 `--no-advertise`，否则观看端会直接连 `127.0.0.1` 或本机网卡，转发路径不会走到。
+
+服务端启动时会向 `stun.l.google.com:19302` 发一条 STUN Binding，并向 `239.255.255.250:1900` 发 SSDP。STUN 返回的是这次 UDP 查询自己的外网地址，不是 `--port` 那个 TCP 端口。没有 IGD 就不会做端口映射，画面也不会改走 UDP。
+
+证书 TLS 是另选的直连方式，默认不用。自签一张证书后：
+
+```bash
+openssl req -x509 -newkey rsa:2048 -keyout server.key -out server.crt -days 3 -nodes -subj "/CN=localhost"
+./build/RemoteServer --secret your-shared-secret --tls --tls-cert server.crt --tls-key server.key
+./build/RemoteQtClient --host 127.0.0.1 --secret your-shared-secret --tls --tls-ca server.crt
+```
+
+没写 `--tls` 时仍然是共享密钥加 ChaCha20。`--tls` 不能和 `--relay` 一起用。Windows 上如果 CMake 没找到 OpenSSL，带 `--tls` 会直接报这个构建不能用 TLS。这次没有在 Windows 上重新编译。
 
 ---
 

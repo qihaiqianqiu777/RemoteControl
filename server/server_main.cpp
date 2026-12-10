@@ -4,9 +4,14 @@
 #include "h264_encoder.hpp"
 #include "input_inject.hpp"
 #include "log.hpp"
+#include "net_discover.hpp"
 #include "protocol.hpp"
 #include "screen_capture.hpp"
 #include "socket_utils.hpp"
+
+#ifdef REMOTE_HAS_OPENSSL
+#include "tls_io.hpp"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -37,11 +42,24 @@ std::atomic<int> requestedBitrate{0};
 std::atomic<bool> needKeyframe{false};
 InputInjector injector;
 
-bool sendRelayHello(SOCKET sock, int role, const std::string &room)
+bool sendRelayHello(SOCKET sock, int role, const std::string &room, const std::string &extra, uint32_t session, bool withSession)
 {
     std::vector<char> body;
     body.push_back(static_cast<char>(role));
     body.insert(body.end(), room.begin(), room.end());
+    if (!extra.empty() || withSession)
+    {
+        body.push_back('\0');
+    }
+    if (withSession)
+    {
+        const char *bytes = reinterpret_cast<const char *>(&session);
+        body.insert(body.end(), bytes, bytes + 4);
+    }
+    else if (!extra.empty())
+    {
+        body.insert(body.end(), extra.begin(), extra.end());
+    }
     return SocketUtils::sendPacket(sock, CMD_RELAY_HELLO, body);
 }
 
@@ -253,6 +271,28 @@ int main(int argc, char **argv)
         Log::error("relay mode needs --room");
         return 1;
     }
+    if (config.useTls && !config.relayHost.empty())
+    {
+        Log::error("--tls is only for direct connections, not --relay");
+        return 1;
+    }
+    if (config.useTls && (config.tlsCert.empty() || config.tlsKey.empty()))
+    {
+        Log::error("--tls needs --tls-cert and --tls-key");
+        return 1;
+    }
+#ifndef REMOTE_HAS_OPENSSL
+    if (config.useTls)
+    {
+        Log::error("this build has no OpenSSL, so --tls is unavailable");
+        return 1;
+    }
+#else
+    if (config.useTls && !TlsIo::initServer(config.tlsCert, config.tlsKey))
+    {
+        return 1;
+    }
+#endif
 
     if (!SocketUtils::init())
     {
@@ -264,18 +304,45 @@ int main(int argc, char **argv)
     }
 
     SOCKET listenSock = INVALID_SOCKET;
-    if (config.relayHost.empty())
+    const bool wantListen = config.relayHost.empty() || config.advertiseDirect;
+    if (wantListen)
     {
         listenSock = SocketUtils::createTcpSocket();
         if (listenSock == INVALID_SOCKET || !SocketUtils::bindAndListen(listenSock, config.port))
         {
             SocketUtils::closeSocket(listenSock);
-            SocketUtils::cleanup();
-            return 1;
+            listenSock = INVALID_SOCKET;
+            if (config.relayHost.empty())
+            {
+                SocketUtils::cleanup();
+                return 1;
+            }
+            Log::warn("direct listen failed; continuing with relay only");
         }
-        Log::info("listening on 0.0.0.0:" + std::to_string(config.port));
+        else
+        {
+            Log::info("listening on 0.0.0.0:" + std::to_string(config.port));
+            const auto stun = NetDiscover::stunBinding(config.stunHost, config.stunPort, 2000);
+            if (stun.ok)
+            {
+                Log::info("STUN saw this UDP query as " + stun.ip + ":" + std::to_string(stun.port) + " (not the TCP listen port)");
+            }
+            else
+            {
+                Log::info("STUN lookup failed for " + config.stunHost + ":" + std::to_string(config.stunPort));
+            }
+            const std::string gateway = NetDiscover::discoverGateway(1000);
+            if (gateway.empty())
+            {
+                Log::info("UPnP IGD not found; listen port was not mapped");
+            }
+            else
+            {
+                Log::info("UPnP gateway " + gateway + " (port mapping is not applied automatically)");
+            }
+        }
     }
-    else
+    if (!config.relayHost.empty())
     {
         Log::info("relay mode " + config.relayHost + ":" + std::to_string(config.relayPort) + " room " + config.room);
     }
@@ -321,25 +388,70 @@ int main(int argc, char **argv)
                              {
                                  if (!config.relayHost.empty())
                                  {
+                                     std::thread([&]()
+                                                 {
+                                     const std::string candidate = config.advertiseDirect && listenSock != INVALID_SOCKET
+                                                                       ? NetDiscover::primaryIPv4() + ":" + std::to_string(config.port)
+                                                                       : std::string();
                                      while (true)
                                      {
-                                         const SOCKET sock = SocketUtils::createTcpSocket();
-                                         if (sock == INVALID_SOCKET ||
-                                             !SocketUtils::connectToServer(sock, config.relayHost.c_str(), config.relayPort) ||
-                                             !sendRelayHello(sock, 1, config.room))
+                                         const SOCKET control = SocketUtils::createTcpSocket();
+                                         if (control == INVALID_SOCKET ||
+                                             !SocketUtils::connectToServer(control, config.relayHost.c_str(), config.relayPort) ||
+                                             !sendRelayHello(control, 1, config.room, candidate, 0, false))
                                          {
-                                             SocketUtils::closeSocket(sock);
+                                             SocketUtils::closeSocket(control);
                                              std::this_thread::sleep_for(std::chrono::seconds(1));
                                              continue;
                                          }
-                                         auto viewer = std::make_shared<Viewer>();
-                                         viewer->sock = sock;
-                                         if (!publishViewer(viewer, config, infoCaptureW.load(), infoCaptureH.load(), infoFrameW.load(), infoFrameH.load()))
+                                         SocketUtils::setRecvTimeout(control, 0);
+                                         Log::info("relay control connected");
+                                         while (true)
                                          {
-                                             std::this_thread::sleep_for(std::chrono::seconds(1));
-                                             continue;
+                                             Packet packet;
+                                             if (!SocketUtils::recvPacket(control, packet))
+                                             {
+                                                 break;
+                                             }
+                                             if (packet.header.cmd != CMD_RELAY_ATTACH || packet.body.size() < 4)
+                                             {
+                                                 continue;
+                                             }
+                                             uint32_t session = 0;
+                                             std::memcpy(&session, packet.body.data(), 4);
+                                             std::thread([session, &config, &infoCaptureW, &infoCaptureH, &infoFrameW, &infoFrameH]()
+                                                         {
+                                                             const SOCKET data = SocketUtils::createTcpSocket();
+                                                             if (data == INVALID_SOCKET ||
+                                                                 !SocketUtils::connectToServer(data, config.relayHost.c_str(), config.relayPort) ||
+                                                                 !sendRelayHello(data, 3, config.room, {}, session, true))
+                                                             {
+                                                                 SocketUtils::closeSocket(data);
+                                                                 return;
+                                                             }
+                                                             auto viewer = std::make_shared<Viewer>();
+                                                             viewer->sock = data;
+                                                             if (!publishViewer(viewer, config, infoCaptureW.load(), infoCaptureH.load(), infoFrameW.load(), infoFrameH.load()))
+                                                             {
+                                                                 return;
+                                                             }
+                                                             receiveLoop(viewer);
+                                                         })
+                                                 .detach();
                                          }
-                                         receiveLoop(viewer);
+                                         SocketUtils::closeSocket(control);
+                                         Log::warn("relay control dropped, reconnecting");
+                                         std::this_thread::sleep_for(std::chrono::seconds(1));
+                                     }
+                                                 })
+                                         .detach();
+                                 }
+
+                                 if (listenSock == INVALID_SOCKET)
+                                 {
+                                     while (true)
+                                     {
+                                         std::this_thread::sleep_for(std::chrono::seconds(1));
                                      }
                                  }
 
@@ -353,6 +465,13 @@ int main(int argc, char **argv)
                                      }
                                      std::thread([sock, &config, &infoCaptureW, &infoCaptureH, &infoFrameW, &infoFrameH]()
                                                  {
+#ifdef REMOTE_HAS_OPENSSL
+                                                     if (config.useTls && !TlsIo::accept(sock))
+                                                     {
+                                                         SocketUtils::closeSocket(sock);
+                                                         return;
+                                                     }
+#endif
                                                      auto viewer = std::make_shared<Viewer>();
                                                      viewer->sock = sock;
                                                      if (!publishViewer(viewer, config, infoCaptureW.load(), infoCaptureH.load(), infoFrameW.load(), infoFrameH.load()))

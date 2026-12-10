@@ -6,6 +6,10 @@
 #include "config.hpp"
 #include "log.hpp"
 
+#ifdef REMOTE_HAS_OPENSSL
+#include "tls_io.hpp"
+#endif
+
 int main(int argc, char *argv[])
 {
     QApplication app(argc, argv);
@@ -36,6 +40,36 @@ int main(int argc, char *argv[])
         Log::error(message);
         return 1;
     }
+    if (config.useTls && !config.relayHost.empty())
+    {
+        const std::string message = "--tls 只能用于直连，不能和 --relay 一起用";
+        QMessageBox::critical(nullptr, "RemoteControl", QString::fromStdString(message));
+        Log::error(message);
+        return 1;
+    }
+    if (config.useTls && config.tlsCa.empty())
+    {
+        const std::string message = "--tls 需要 --tls-ca，用来校验服务端证书";
+        QMessageBox::critical(nullptr, "RemoteControl", QString::fromStdString(message));
+        Log::error(message);
+        return 1;
+    }
+#ifndef REMOTE_HAS_OPENSSL
+    if (config.useTls)
+    {
+        const std::string message = "这个构建没有 OpenSSL，不能使用 --tls";
+        QMessageBox::critical(nullptr, "RemoteControl", QString::fromStdString(message));
+        Log::error(message);
+        return 1;
+    }
+#else
+    if (config.useTls && !TlsIo::initClient(config.tlsCa))
+    {
+        const std::string message = "TLS 初始化失败";
+        QMessageBox::critical(nullptr, "RemoteControl", QString::fromStdString(message));
+        return 1;
+    }
+#endif
 
     if (!SocketUtils::init())
     {

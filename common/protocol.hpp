@@ -57,7 +57,11 @@ enum Cmd
     CMD_HEARTBEAT = 110,      // 画面静止时也保持连接，避免收包超时
     CMD_STREAM_INFO = 120,    // 采集分辨率和编码分辨率
     CMD_SET_BITRATE = 130,    // 客户端请求新的码率
-    CMD_RELAY_HELLO = 140,    // 连上中继时的第一包，中继自己消费
+    CMD_RELAY_HELLO = 140,     // 连上中继时的第一包，中继自己消费
+    CMD_RELAY_ATTACH = 141,    // 中继通知主机：有新的观看端，带会话号
+    CMD_RELAY_CANDIDATE = 142, // 中继告诉观看端：可以先试的直连地址
+    CMD_RELAY_CANCEL = 143,    // 观看端已经直连成功，取消这一路转发
+    CMD_RELAY_PROCEED = 144,   // 观看端直连失败或没有候选，继续走中继转发
     CMD_SCREEN_FRAME = 200,   // 早期 BMP 帧，当前主路径不再发送
     CMD_VIDEO_PACKET = 210,   // VideoPacketMeta + H.264
     CMD_MOUSE_MOVE = 300,     // 采集坐标系里的绝对位置
