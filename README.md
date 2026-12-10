@@ -13,7 +13,7 @@
 * Winsock TCP 服务端和 Qt 客户端
 * 自定义数据包，处理粘包和拆包
 * 启动时的共享密钥握手。没有密钥的连接在传画面之前会被关掉
-* DXGI Desktop Duplication 采集，鼠标在哪块屏就抓哪块屏
+* 桌面采集，鼠标在哪块屏就抓哪块屏。Windows 用 DXGI Desktop Duplication，Linux 用 X11 RandR + MIT-SHM
 * BGRA 画面编成 H.264
 * 低延迟编码参数：`ultrafast`、`zerolatency`、`baseline`、不用 B 帧
 * Qt 客户端解码并显示，右上角有连接状态、帧率、分辨率和大小
@@ -38,9 +38,10 @@
 * C++17
 * CMake
 * Qt 6 Widgets
-* Winsock2
-* DXGI Desktop Duplication
-* Direct3D 11
+* Winsock2 / POSIX sockets
+* DXGI Desktop Duplication（Windows）
+* X11 XShm + RandR（Linux）
+* Direct3D 11（Windows）
 * FFmpeg
 * libx264
 * vcpkg
@@ -67,7 +68,10 @@ RemoteControl
 │
 ├── server
 │   ├── server_main.cpp        # 服务端入口
-│   └── dxgi_capture.hpp       # DXGI 采集。在 server/，不在 common/
+│   ├── screen_capture.hpp     # 按系统选择采集实现
+│   ├── capture_types.hpp      # 采集结果和黑帧判断
+│   ├── dxgi_capture.hpp       # Windows DXGI 采集
+│   └── x11_capture.hpp        # Linux X11 采集
 │
 ├── qt_client
 │   ├── client_main.cpp
@@ -174,7 +178,7 @@ accept
     ↓
 握手失败就关掉这个连接，继续 accept
     ↓
-按鼠标所在屏幕初始化 DXGI
+按鼠标所在屏幕初始化采集（Windows DXGI / Linux X11）
     ↓
 初始化编码器，第一帧强制 IDR
     ↓
@@ -237,6 +241,25 @@ cd C:\dev\vcpkg
 
 路径可以不在 `C:\dev\vcpkg`。CMake 不再写死盘符，它使用 vcpkg toolchain 里 `find_package(FFMPEG)` 给出的头文件和库。
 
+### Linux
+
+需要一个 X11 会话（`DISPLAY` 有值）。Wayland 单独跑时服务端抓不到屏幕；开了 XWayland 时可以抓 X11 窗口，抓不到原生 Wayland 画面。没有用 PipeWire，因为现有服务端是同步取一帧 BGRA，XShmGetImage 正好接上。
+
+```bash
+sudo apt install build-essential cmake pkg-config \
+  qt6-base-dev \
+  libavcodec-dev libavutil-dev libswscale-dev libx264-dev \
+  libx11-dev libxext-dev libxrandr-dev
+```
+
+```bash
+cmake -S . -B build
+cmake --build build -j
+./build/protocol_tests
+```
+
+FFmpeg 走 pkg-config，不需要 vcpkg。
+
 ---
 
 ## 配置和构建
@@ -296,7 +319,23 @@ cmake --build build --config Debug --target protocol_tests
 
 也可以把这些项写进 `config.ini`，然后直接运行 exe。
 
-只想抓一张本地截图、不传输时，运行 `CaptureProbe.exe`。它会在当前目录写 `dxgi_monitor.bmp`，这个文件不应该提交。
+只想抓一张本地截图、不传输时，运行 `CaptureProbe`。它会在当前目录写 `capture.bmp`，这个文件不应该提交。
+
+### Linux
+
+服务端和客户端都要能访问同一个 `DISPLAY`。先开服务端：
+
+```bash
+./build/RemoteServer --secret your-shared-secret
+```
+
+再开客户端：
+
+```bash
+./build/RemoteQtClient --host 127.0.0.1 --port 9999 --secret your-shared-secret
+```
+
+另一台机器把 `--host` 换成服务端的 IP，并且那台机器自己要有 X11 才能显示窗口。服务端机器必须有 X11，否则没有画面可抓。
 
 ---
 

@@ -1,5 +1,6 @@
 #pragma once
 
+#if defined(_WIN32)
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -8,6 +9,7 @@
 #endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#endif
 
 #include <QWidget>
 #include <QLabel>

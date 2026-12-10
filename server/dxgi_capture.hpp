@@ -16,14 +16,8 @@
 #include <cstring>
 
 #include "bmp_utils.hpp"
+#include "capture_types.hpp"
 #include "log.hpp"
-
-enum class CaptureStatus
-{
-    Frame,
-    Timeout,
-    Error
-};
 
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
@@ -352,19 +346,7 @@ public:
 
     bool isBlackFrame(const std::vector<unsigned char> &pixels)
     {
-        if (pixels.empty())
-        {
-            return true;
-        }
-        long long sum = 0;
-
-        for (size_t i = 0; i + 3 < pixels.size(); i += 4)
-        {
-            sum += pixels[i];     // B
-            sum += pixels[i + 1]; // G
-            sum += pixels[i + 2]; // R
-        }
-        return sum < 1000;
+        return frameIsBlack(pixels);
     }
 
     // 创建 CPU 可读的 staging texture

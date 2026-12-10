@@ -1,6 +1,8 @@
 #pragma once
 
+#if defined(_WIN32)
 #define _CRT_RAND_S
+#endif
 
 #include "auth.hpp"
 #include "log.hpp"
@@ -13,6 +15,11 @@
 #include <cstring>
 #include <string>
 #include <vector>
+
+#if !defined(_WIN32)
+#include <cerrno>
+#include <sys/random.h>
+#endif
 
 // 启动时的共享密钥握手。
 //
@@ -140,6 +147,7 @@ public:
 private:
     static bool fillRandom(uint8_t *dst, std::size_t n)
     {
+#if defined(_WIN32)
         std::size_t offset = 0;
         while (offset < n)
         {
@@ -153,5 +161,22 @@ private:
             offset += chunk;
         }
         return true;
+#else
+        std::size_t offset = 0;
+        while (offset < n)
+        {
+            const ssize_t got = getrandom(dst + offset, n - offset, 0);
+            if (got < 0)
+            {
+                if (errno == EINTR)
+                {
+                    continue;
+                }
+                return false;
+            }
+            offset += static_cast<std::size_t>(got);
+        }
+        return true;
+#endif
     }
 };

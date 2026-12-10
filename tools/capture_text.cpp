@@ -1,12 +1,15 @@
-#include "../server/dxgi_capture.hpp"
+#include "../server/screen_capture.hpp"
 #include "../common/file_utils.hpp"
 
+#include <chrono>
+#include <thread>
+
 // 单独的采集探针：鼠标在哪个屏幕就抓哪个屏幕，存一张 bmp。
-// 不参与 RemoteServer / RemoteQtClient。bmp 已被 gitignore。
+// Windows 走 DXGI，Linux 走 X11。不参与正常的远程桌面传输。bmp 已被 gitignore。
 
 int main()
 {
-    DxgiCapture capture;
+    ScreenCapture capture;
 
     if (!capture.initByCursorMonitor())
     {
@@ -35,7 +38,7 @@ int main()
             Log::info("no valid frame, retry...");
         }
 
-        Sleep(100);
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
 
     if (!gotFrame)
@@ -57,12 +60,12 @@ int main()
         return 1;
     }
 
-    if (!FileUtils::writeBinaryFile("dxgi_monitor.bmp", bmpData))
+    if (!FileUtils::writeBinaryFile("capture.bmp", bmpData))
     {
         Log::error("write bmp failed");
         return 1;
     }
 
-    Log::info("save dxgi_monitor.bmp success");
+    Log::info("save capture.bmp success");
     return 0;
 }

@@ -1,15 +1,37 @@
 #pragma once
 
+#if defined(_WIN32)
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
-
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#else
+#include <arpa/inet.h>
+#include <cerrno>
+#include <csignal>
+#include <cstring>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+using SOCKET = int;
+#ifndef INVALID_SOCKET
+#define INVALID_SOCKET (-1)
+#endif
+#ifndef SOCKET_ERROR
+#define SOCKET_ERROR (-1)
+#endif
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
+#endif
 
 #include "log.hpp"
 #include "protocol.hpp"
@@ -20,36 +42,38 @@
 class SocketUtils
 {
 public:
-    // 初始化 Winsock
-    // 所有 socket 操作之前必须调用一次
+    // 初始化套接字库。
+    // Windows 必须先 WSAStartup。Linux 这里只挡住写已关闭套接字时的 SIGPIPE。
     static bool init()
     {
+#if defined(_WIN32)
         WSADATA wsaData;
-
         if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0)
         {
-            Log::error("WSAStartup failed: " + std::to_string(WSAGetLastError()));
+            Log::error("WSAStartup failed: " + socketErrorText());
             return false;
         }
-
+#else
+        std::signal(SIGPIPE, SIG_IGN);
+#endif
         return true;
     }
 
-    // 清理 Winsock
-    // 程序结束前调用
+    // 程序结束前调用。Linux 没有对应的全局清理。
     static void cleanup()
     {
+#if defined(_WIN32)
         WSACleanup();
+#endif
     }
 
     // 创建 TCP socket
     static SOCKET createTcpSocket()
     {
-        SOCKET sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-
+        const SOCKET sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
         if (sock == INVALID_SOCKET)
         {
-            Log::error("socket failed: " + std::to_string(WSAGetLastError()));
+            Log::error("socket failed: " + socketErrorText());
             return sock;
         }
 
@@ -62,7 +86,11 @@ public:
     {
         if (sock != INVALID_SOCKET)
         {
+#if defined(_WIN32)
             closesocket(sock);
+#else
+            ::close(sock);
+#endif
         }
     }
 
@@ -76,7 +104,7 @@ public:
         return setTimeout(sock, SO_SNDTIMEO, timeoutMs, "SO_SNDTIMEO");
     }
 
-    // Windows 的 SO_RCVTIMEO / SO_SNDTIMEO 是毫秒，不是 timeval。
+    // Windows 的超时是毫秒 DWORD。Linux 是 timeval。
     static bool setTimeout(SOCKET sock, int option, int timeoutMs, const char *name)
     {
         if (timeoutMs <= 0)
@@ -85,10 +113,18 @@ public:
             return false;
         }
 
+#if defined(_WIN32)
         const DWORD timeout = static_cast<DWORD>(timeoutMs);
-        if (setsockopt(sock, SOL_SOCKET, option, reinterpret_cast<const char *>(&timeout), sizeof(timeout)) == SOCKET_ERROR)
+        const int result = setsockopt(sock, SOL_SOCKET, option, reinterpret_cast<const char *>(&timeout), sizeof(timeout));
+#else
+        timeval timeout{};
+        timeout.tv_sec = timeoutMs / 1000;
+        timeout.tv_usec = (timeoutMs % 1000) * 1000;
+        const int result = setsockopt(sock, SOL_SOCKET, option, &timeout, sizeof(timeout));
+#endif
+        if (result == SOCKET_ERROR)
         {
-            Log::warn(std::string(name) + " failed: " + std::to_string(WSAGetLastError()));
+            Log::warn(std::string(name) + " failed: " + socketErrorText());
             return false;
         }
         return true;
@@ -96,10 +132,14 @@ public:
 
     static void setNoDelay(SOCKET sock)
     {
+#if defined(_WIN32)
         BOOL yes = TRUE;
+#else
+        int yes = 1;
+#endif
         if (setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char *>(&yes), sizeof(yes)) == SOCKET_ERROR)
         {
-            Log::warn("TCP_NODELAY failed: " + std::to_string(WSAGetLastError()));
+            Log::warn("TCP_NODELAY failed: " + socketErrorText());
         }
     }
 
@@ -122,18 +162,23 @@ public:
         const int gai = getaddrinfo(ip, nullptr, &hints, &result);
         if (gai != 0 || result == nullptr)
         {
-            Log::error(std::string("resolve host failed: ") + (ip == nullptr ? "" : ip));
+            Log::error(std::string("resolve host failed: ") + ip);
             return false;
         }
 
-        SOCKADDR_IN serverAddr{};
-        serverAddr = *reinterpret_cast<SOCKADDR_IN *>(result->ai_addr);
+        sockaddr_in serverAddr{};
+        serverAddr = *reinterpret_cast<sockaddr_in *>(result->ai_addr);
         serverAddr.sin_port = htons(port);
         freeaddrinfo(result);
 
-        if (connect(sock, reinterpret_cast<sockaddr *>(&serverAddr), sizeof(serverAddr)) == SOCKET_ERROR)
+#if defined(_WIN32)
+        const int addrLen = static_cast<int>(sizeof(serverAddr));
+#else
+        const socklen_t addrLen = sizeof(serverAddr);
+#endif
+        if (connect(sock, reinterpret_cast<sockaddr *>(&serverAddr), addrLen) == SOCKET_ERROR)
         {
-            Log::error("connect failed: " + std::to_string(WSAGetLastError()));
+            Log::error("connect failed: " + socketErrorText());
             return false;
         }
 
@@ -144,26 +189,35 @@ public:
     // 服务端绑定端口并监听。
     static bool bindAndListen(SOCKET listenSock, unsigned short port, int backlog = 8)
     {
+#if defined(_WIN32)
         BOOL reuse = TRUE;
+#else
+        int reuse = 1;
+#endif
         if (setsockopt(listenSock, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char *>(&reuse), sizeof(reuse)) == SOCKET_ERROR)
         {
-            Log::warn("SO_REUSEADDR failed: " + std::to_string(WSAGetLastError()));
+            Log::warn("SO_REUSEADDR failed: " + socketErrorText());
         }
 
-        SOCKADDR_IN addr{};
+        sockaddr_in addr{};
         addr.sin_family = AF_INET;
         addr.sin_port = htons(port);
-        addr.sin_addr.s_addr = INADDR_ANY;
+        addr.sin_addr.s_addr = htonl(INADDR_ANY);
 
-        if (bind(listenSock, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == SOCKET_ERROR)
+#if defined(_WIN32)
+        const int addrLen = static_cast<int>(sizeof(addr));
+#else
+        const socklen_t addrLen = sizeof(addr);
+#endif
+        if (bind(listenSock, reinterpret_cast<sockaddr *>(&addr), addrLen) == SOCKET_ERROR)
         {
-            Log::error("bind failed: " + std::to_string(WSAGetLastError()));
+            Log::error("bind failed: " + socketErrorText());
             return false;
         }
 
         if (listen(listenSock, backlog) == SOCKET_ERROR)
         {
-            Log::error("listen failed: " + std::to_string(WSAGetLastError()));
+            Log::error("listen failed: " + socketErrorText());
             return false;
         }
         return true;
@@ -171,17 +225,21 @@ public:
 
     static SOCKET acceptClient(SOCKET listenSock)
     {
-        SOCKADDR_IN clientAddr{};
-        int clientAddrLen = sizeof(clientAddr);
+        sockaddr_in clientAddr{};
+#if defined(_WIN32)
+        int clientAddrLen = static_cast<int>(sizeof(clientAddr));
+#else
+        socklen_t clientAddrLen = sizeof(clientAddr);
+#endif
 
-        SOCKET clientSock = accept(
+        const SOCKET clientSock = accept(
             listenSock,
             reinterpret_cast<sockaddr *>(&clientAddr),
             &clientAddrLen);
 
         if (clientSock == INVALID_SOCKET)
         {
-            Log::error("accept failed: " + std::to_string(WSAGetLastError()));
+            Log::error("accept failed: " + socketErrorText());
             return clientSock;
         }
 
@@ -207,13 +265,13 @@ public:
                 }
                 if (ret == SOCKET_ERROR)
                 {
-                    const int err = WSAGetLastError();
-                    if (err == WSAETIMEDOUT)
+                    const int err = lastSocketError();
+                    if (isTimeoutError(err))
                     {
                         Log::warn("recv timeout");
                         return IoStatus::Timeout;
                     }
-                    Log::error("recv failed: " + std::to_string(err));
+                    Log::error("recv failed: " + socketErrorText());
                     return IoStatus::Error;
                 }
                 n = ret;
@@ -270,18 +328,23 @@ public:
 
         while (sent < len)
         {
-            const int ret = send(sock, data + sent, len - sent, 0);
+#if defined(_WIN32)
+            const int flags = 0;
+#else
+            const int flags = MSG_NOSIGNAL;
+#endif
+            const int ret = send(sock, data + sent, len - sent, flags);
 
             if (ret == SOCKET_ERROR)
             {
-                const int err = WSAGetLastError();
-                if (err == WSAETIMEDOUT)
+                const int err = lastSocketError();
+                if (isTimeoutError(err))
                 {
                     Log::warn("send timeout");
                 }
                 else
                 {
-                    Log::error("send failed: " + std::to_string(err));
+                    Log::error("send failed: " + socketErrorText());
                 }
                 return false;
             }
@@ -308,5 +371,33 @@ public:
             sock,
             packet.data(),
             static_cast<int>(packet.size()));
+    }
+
+private:
+    static int lastSocketError()
+    {
+#if defined(_WIN32)
+        return WSAGetLastError();
+#else
+        return errno;
+#endif
+    }
+
+    static bool isTimeoutError(int err)
+    {
+#if defined(_WIN32)
+        return err == WSAETIMEDOUT;
+#else
+        return err == EAGAIN || err == EWOULDBLOCK || err == ETIMEDOUT;
+#endif
+    }
+
+    static std::string socketErrorText()
+    {
+#if defined(_WIN32)
+        return std::to_string(WSAGetLastError());
+#else
+        return std::strerror(errno);
+#endif
     }
 };

@@ -173,6 +173,13 @@ public:
         {
             const auto setOpt = [&](const char *name, const char *value)
             {
+                // 有的发行版 libx264 去掉了 annexb 开关，默认就是 Annex B。
+                // 找不到这个选项不算失败，只要没打开 GLOBAL_HEADER。
+                if (av_opt_find(codecCtx->priv_data, name, nullptr, 0, AV_OPT_SEARCH_CHILDREN) == nullptr)
+                {
+                    Log::info(std::string("encoder option not present: ") + name);
+                    return;
+                }
                 if (av_opt_set(codecCtx->priv_data, name, value, 0) < 0)
                 {
                     Log::warn(std::string("encoder option failed: ") + name);

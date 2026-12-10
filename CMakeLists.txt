@@ -28,14 +28,23 @@ endif()
 enable_testing()
 add_test(NAME protocol_tests COMMAND protocol_tests)
 
-if (NOT WIN32)
-    message(STATUS "RemoteServer and RemoteQtClient are Windows-only. Built protocol_tests only.")
-    return()
+find_package(Threads REQUIRED)
+
+if (WIN32)
+    set(REMOTE_SOCKET_LIBS ws2_32)
+    set(REMOTE_CAPTURE_LIBS d3d11 dxgi)
+else()
+    find_package(X11 REQUIRED COMPONENTS Xext Xrandr)
+    set(REMOTE_SOCKET_LIBS)
+    set(REMOTE_CAPTURE_LIBS X11::X11 X11::Xext X11::Xrandr)
 endif()
 
 find_package(Qt6 REQUIRED COMPONENTS Widgets)
-find_package(FFMPEG REQUIRED)
 
+# Windows 上 vcpkg 的 FindFFMPEG 会填 FFMPEG_LIBRARIES。
+# Linux 发行版没有这个模块，改用 pkg-config 的 libavcodec/libavutil/libswscale。
+set(REMOTE_USE_PKGCONFIG_FFMPEG OFF)
+find_package(FFMPEG QUIET)
 if (NOT FFMPEG_LIBRARIES AND DEFINED FFmpeg_LIBRARIES)
     set(FFMPEG_LIBRARIES ${FFmpeg_LIBRARIES})
 endif()
@@ -45,31 +54,36 @@ endif()
 if (NOT FFMPEG_LIBRARY_DIRS AND DEFINED FFmpeg_LIBRARY_DIRS)
     set(FFMPEG_LIBRARY_DIRS ${FFmpeg_LIBRARY_DIRS})
 endif()
-
 if (NOT FFMPEG_LIBRARIES)
-    message(FATAL_ERROR
-        "find_package(FFMPEG) did not set FFMPEG_LIBRARIES. "
-        "Configure with the vcpkg toolchain, for example "
-        "-DCMAKE_TOOLCHAIN_FILE=<vcpkg>/scripts/buildsystems/vcpkg.cmake")
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavcodec libavutil libswscale)
+    set(REMOTE_USE_PKGCONFIG_FFMPEG ON)
 endif()
 
 qt_standard_project_setup()
 
 function(remote_link_ffmpeg target_name)
-    target_include_directories(${target_name}
-        PRIVATE
-        ${FFMPEG_INCLUDE_DIRS}
-    )
-    if (FFMPEG_LIBRARY_DIRS)
-        target_link_directories(${target_name}
+    if (REMOTE_USE_PKGCONFIG_FFMPEG)
+        target_link_libraries(${target_name}
             PRIVATE
-            ${FFMPEG_LIBRARY_DIRS}
+            PkgConfig::FFMPEG
+        )
+    else()
+        target_include_directories(${target_name}
+            PRIVATE
+            ${FFMPEG_INCLUDE_DIRS}
+        )
+        if (FFMPEG_LIBRARY_DIRS)
+            target_link_directories(${target_name}
+                PRIVATE
+                ${FFMPEG_LIBRARY_DIRS}
+            )
+        endif()
+        target_link_libraries(${target_name}
+            PRIVATE
+            ${FFMPEG_LIBRARIES}
         )
     endif()
-    target_link_libraries(${target_name}
-        PRIVATE
-        ${FFMPEG_LIBRARIES}
-    )
 endfunction()
 
 # ==============================
@@ -88,9 +102,9 @@ target_include_directories(RemoteServer
 
 target_link_libraries(RemoteServer
     PRIVATE
-    ws2_32
-    d3d11
-    dxgi
+    Threads::Threads
+    ${REMOTE_SOCKET_LIBS}
+    ${REMOTE_CAPTURE_LIBS}
 )
 
 remote_link_ffmpeg(RemoteServer)
@@ -114,7 +128,8 @@ target_include_directories(RemoteQtClient
 target_link_libraries(RemoteQtClient
     PRIVATE
     Qt6::Widgets
-    ws2_32
+    Threads::Threads
+    ${REMOTE_SOCKET_LIBS}
 )
 
 remote_link_ffmpeg(RemoteQtClient)
@@ -135,6 +150,5 @@ target_include_directories(CaptureProbe
 
 target_link_libraries(CaptureProbe
     PRIVATE
-    d3d11
-    dxgi
+    ${REMOTE_CAPTURE_LIBS}
 )

@@ -1,8 +1,8 @@
 #include "auth_session.hpp"
 #include "config.hpp"
-#include "dxgi_capture.hpp"
 #include "h264_encoder.hpp"
 #include "log.hpp"
+#include "screen_capture.hpp"
 #include "socket_utils.hpp"
 
 #include <algorithm>
@@ -33,7 +33,7 @@ bool sendHeartbeat(SOCKET clientSock, std::chrono::steady_clock::time_point &las
 
 // 一个已认证客户端的采集、编码、发送。
 // 断开或发送失败只结束这次会话，进程回到 accept。
-bool serveClient(SOCKET clientSock, DxgiCapture &capture, const AppConfig &config)
+bool serveClient(SOCKET clientSock, ScreenCapture &capture, const AppConfig &config)
 {
     H264Encoder encoder;
     if (!encoder.init(capture.getWidth(), capture.getHeight(), config.fps, config.bitrate))
@@ -184,7 +184,7 @@ int main(int argc, char **argv)
 
     Log::info("listening on 0.0.0.0:" + std::to_string(config.port));
 
-    DxgiCapture capture;
+    ScreenCapture capture;
     if (!capture.initByCursorMonitor())
     {
         Log::error("initByCursorMonitor failed");
@@ -195,8 +195,8 @@ int main(int argc, char **argv)
 
     Log::info("capture size: " + std::to_string(capture.getWidth()) + "x" + std::to_string(capture.getHeight()));
 
-    // DXGI Desktop Duplication 同一个输出只能有一个消费者，编码器也保存着帧状态。
-    // 所以同一时间只服务一个已经通过握手的客户端。它断开以后回到 accept，进程不退出。
+    // 编码器保存着一路线程的帧状态。Windows 上同一块屏的 DXGI 也只能有一个消费者。
+    // 所以两个平台都是同一时间只服务一个已经通过握手的客户端。断开以后回到 accept。
     while (true)
     {
         Log::info("waiting for client");
