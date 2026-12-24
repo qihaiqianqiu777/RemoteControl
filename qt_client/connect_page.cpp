@@ -1,15 +1,14 @@
 #include "connect_page.hpp"
 
 #include <QCheckBox>
+#include <QFileDialog>
+#include <QFrame>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
 #include <QPushButton>
-#include <QRadioButton>
 #include <QSpinBox>
 #include <QVBoxLayout>
-#include <QFileDialog>
-#include <QFrame>
 
 namespace
 {
@@ -21,18 +20,23 @@ QLabel *fieldLabel(const QString &text)
     return label;
 }
 
-QString recentTitle(const RecentTarget &item)
+QString recentBadgeText(const RecentTarget &item)
+{
+    if (item.useRelay)
+    {
+        return "中继";
+    }
+    return item.useTls ? "TLS" : "直连";
+}
+
+QString recentAddressText(const RecentTarget &item)
 {
     const QString where = QString::fromStdString(item.host) + ":" + QString::number(item.port);
     if (item.useRelay)
     {
-        return QString("中继 %1 / %2").arg(where, QString::fromStdString(item.room));
+        return QString("%1  /  %2").arg(where, QString::fromStdString(item.room));
     }
-    if (item.useTls)
-    {
-        return QString("直连 %1 · TLS").arg(where);
-    }
-    return QString("直连 %1").arg(where);
+    return where;
 }
 
 } // namespace
@@ -47,137 +51,186 @@ ConnectPage::ConnectPage(const AppConfig &seed, QWidget *parent)
 
     auto *row = new QHBoxLayout;
     row->addStretch(1);
+
     auto *card = new QFrame;
     card->setObjectName("connectCard");
-    card->setFixedWidth(500);
+    card->setFixedWidth(520);
     auto *form = new QVBoxLayout(card);
-    form->setContentsMargins(28, 26, 28, 22);
-    form->setSpacing(10);
+    form->setContentsMargins(32, 28, 32, 26);
+    form->setSpacing(12);
 
+    // 顶部品牌区
+    auto *headerRow = new QHBoxLayout;
+    headerRow->setSpacing(12);
+    auto *logoBadge = new QLabel("RC");
+    logoBadge->setObjectName("logoBadge");
+    logoBadge->setAlignment(Qt::AlignCenter);
+    logoBadge->setFixedSize(44, 44);
+
+    auto *titleCol = new QVBoxLayout;
+    titleCol->setSpacing(2);
     auto *title = new QLabel("RemoteControl");
     title->setObjectName("appTitle");
-    auto *subtitle = new QLabel("连接到正在运行 RemoteServer 的电脑。共享密钥要和对方一致。");
+    auto *subtitle = new QLabel("低延迟跨平台远程桌面 · 共享密钥需与被控端一致");
     subtitle->setObjectName("appSubtitle");
     subtitle->setWordWrap(true);
+    titleCol->addWidget(title);
+    titleCol->addWidget(subtitle);
 
-    directRadio = new QRadioButton("直连");
-    relayRadio = new QRadioButton("经中继");
-    directRadio->setChecked(seed.relayHost.empty());
-    relayRadio->setChecked(!seed.relayHost.empty());
-    auto *modeRow = new QHBoxLayout;
-    modeRow->addWidget(directRadio);
-    modeRow->addSpacing(16);
-    modeRow->addWidget(relayRadio);
-    modeRow->addStretch(1);
+    headerRow->addWidget(logoBadge, 0, Qt::AlignTop);
+    headerRow->addLayout(titleCol, 1);
 
+    // 分段式模式切换（直连 / 经中继）
+    auto *modeSwitch = new QFrame;
+    modeSwitch->setObjectName("segmentedSwitch");
+    auto *modeRow = new QHBoxLayout(modeSwitch);
+    modeRow->setContentsMargins(4, 4, 4, 4);
+    modeRow->setSpacing(4);
+
+    directTab = new QPushButton("局域网 / 直连");
+    relayTab = new QPushButton("跨网中继");
+    directTab->setObjectName("segmentBtn");
+    relayTab->setObjectName("segmentBtn");
+    directTab->setCheckable(true);
+    relayTab->setCheckable(true);
+    directTab->setCursor(Qt::PointingHandCursor);
+    relayTab->setCursor(Qt::PointingHandCursor);
+    modeRow->addWidget(directTab, 1);
+    modeRow->addWidget(relayTab, 1);
+
+    // 直连字段
     directFields = new QWidget;
     auto *directLayout = new QVBoxLayout(directFields);
     directLayout->setContentsMargins(0, 0, 0, 0);
-    directLayout->setSpacing(6);
+    directLayout->setSpacing(8);
     auto *directRow = new QHBoxLayout;
+    directRow->setSpacing(10);
+
     auto *hostCol = new QVBoxLayout;
-    hostCol->setSpacing(4);
+    hostCol->setSpacing(5);
     hostEdit = new QLineEdit(QString::fromStdString(seed.host));
-    hostEdit->setPlaceholderText("主机名或 IP");
-    hostCol->addWidget(fieldLabel("主机"));
+    hostEdit->setPlaceholderText("例如 192.168.1.10 或主机名");
+    hostCol->addWidget(fieldLabel("被控端地址"));
     hostCol->addWidget(hostEdit);
+
     auto *portCol = new QVBoxLayout;
-    portCol->setSpacing(4);
+    portCol->setSpacing(5);
     portSpin = new QSpinBox;
     portSpin->setRange(1, 65535);
     portSpin->setValue(seed.port == 0 ? 9999 : seed.port);
     portCol->addWidget(fieldLabel("端口"));
     portCol->addWidget(portSpin);
+
     directRow->addLayout(hostCol, 1);
     directRow->addLayout(portCol);
     directLayout->addLayout(directRow);
 
+    // 中继字段
     relayFields = new QWidget;
     auto *relayLayout = new QVBoxLayout(relayFields);
     relayLayout->setContentsMargins(0, 0, 0, 0);
-    relayLayout->setSpacing(6);
+    relayLayout->setSpacing(8);
     auto *relayRow = new QHBoxLayout;
+    relayRow->setSpacing(10);
+
     auto *relayHostCol = new QVBoxLayout;
-    relayHostCol->setSpacing(4);
+    relayHostCol->setSpacing(5);
     relayHostEdit = new QLineEdit(QString::fromStdString(seed.relayHost));
-    relayHostEdit->setPlaceholderText("中继主机");
+    relayHostEdit->setPlaceholderText("中继服务器 IP 或域名");
     relayHostCol->addWidget(fieldLabel("中继主机"));
     relayHostCol->addWidget(relayHostEdit);
+
     auto *relayPortCol = new QVBoxLayout;
-    relayPortCol->setSpacing(4);
+    relayPortCol->setSpacing(5);
     relayPortSpin = new QSpinBox;
     relayPortSpin->setRange(1, 65535);
     relayPortSpin->setValue(seed.relayPort == 0 ? 9999 : seed.relayPort);
     relayPortCol->addWidget(fieldLabel("端口"));
     relayPortCol->addWidget(relayPortSpin);
+
     relayRow->addLayout(relayHostCol, 1);
     relayRow->addLayout(relayPortCol);
+
     roomEdit = new QLineEdit(QString::fromStdString(seed.room));
-    roomEdit->setPlaceholderText("房间名");
+    roomEdit->setPlaceholderText("输入与被控端一致的房间名");
     relayLayout->addLayout(relayRow);
-    relayLayout->addWidget(fieldLabel("房间"));
+    relayLayout->addWidget(fieldLabel("房间名"));
     relayLayout->addWidget(roomEdit);
 
+    // 共享密钥行（内联显示/隐藏按钮）
+    auto *secretRow = new QHBoxLayout;
+    secretRow->setSpacing(8);
     secretEdit = new QLineEdit(QString::fromStdString(seed.secret));
     secretEdit->setEchoMode(QLineEdit::Password);
     secretEdit->setPlaceholderText("至少 8 个字符");
-    auto *showSecret = new QCheckBox("显示密钥");
+    toggleSecretBtn = new QPushButton("显示");
+    toggleSecretBtn->setObjectName("ghostButton");
+    toggleSecretBtn->setCheckable(true);
+    toggleSecretBtn->setFixedWidth(68);
+    toggleSecretBtn->setCursor(Qt::PointingHandCursor);
+    secretRow->addWidget(secretEdit, 1);
+    secretRow->addWidget(toggleSecretBtn);
 
-    tlsFields = new QWidget;
+    // TLS 安全区
+    tlsFields = new QFrame;
+    tlsFields->setObjectName("subPanel");
     auto *tlsLayout = new QVBoxLayout(tlsFields);
-    tlsLayout->setContentsMargins(0, 0, 0, 0);
-    tlsLayout->setSpacing(6);
-    tlsCheck = new QCheckBox("使用证书 TLS（默认关闭，不能和中继一起用）");
+    tlsLayout->setContentsMargins(12, 10, 12, 10);
+    tlsLayout->setSpacing(8);
+    tlsCheck = new QCheckBox("启用证书 TLS 加密（仅直连模式）");
     tlsCheck->setChecked(seed.useTls);
     auto *caRow = new QHBoxLayout;
+    caRow->setSpacing(8);
     caEdit = new QLineEdit(QString::fromStdString(seed.tlsCa));
-    caEdit->setPlaceholderText("CA 证书，自签时就是服务端的证书");
-    auto *browse = new QPushButton("浏览");
+    caEdit->setPlaceholderText("选择 CA 证书路径（自签时即服务端证书）");
+    browseCaBtn = new QPushButton("浏览...");
+    browseCaBtn->setObjectName("ghostButton");
+    browseCaBtn->setCursor(Qt::PointingHandCursor);
     caRow->addWidget(caEdit, 1);
-    caRow->addWidget(browse);
+    caRow->addWidget(browseCaBtn);
     tlsLayout->addWidget(tlsCheck);
-    tlsLayout->addWidget(fieldLabel("CA 证书"));
     tlsLayout->addLayout(caRow);
 #ifndef REMOTE_HAS_OPENSSL
     tlsCheck->setEnabled(false);
     tlsCheck->setChecked(false);
     caEdit->setEnabled(false);
-    browse->setEnabled(false);
-    tlsCheck->setToolTip("这个构建没有 OpenSSL，不能使用 TLS");
+    browseCaBtn->setEnabled(false);
+    tlsCheck->setToolTip("当前构建未启用 OpenSSL，不支持 TLS");
 #endif
 
     formError = new QLabel;
     formError->setObjectName("formError");
     formError->setWordWrap(true);
+    formError->hide();
 
-    auto *connectButton = new QPushButton("连接");
+    auto *connectButton = new QPushButton("开始连接");
     connectButton->setObjectName("primaryButton");
     connectButton->setDefault(true);
+    connectButton->setMinimumHeight(42);
     connectButton->setCursor(Qt::PointingHandCursor);
 
-    auto *hint = new QLabel("命令行和 config.ini 仍然有效。最近连接只记地址，不记密钥。");
+    auto *hint = new QLabel("提示：命令行参数与 config.ini 同样生效；最近连接仅保存地址，不保存密钥。");
     hint->setObjectName("hintLabel");
     hint->setWordWrap(true);
 
+    // 最近连接区
     recentBox = new QWidget;
     auto *recentOuter = new QVBoxLayout(recentBox);
-    recentOuter->setContentsMargins(0, 4, 0, 0);
-    recentOuter->setSpacing(4);
+    recentOuter->setContentsMargins(0, 6, 0, 0);
+    recentOuter->setSpacing(6);
     recentOuter->addWidget(fieldLabel("最近连接"));
     recentLayout = new QVBoxLayout;
     recentLayout->setContentsMargins(0, 0, 0, 0);
-    recentLayout->setSpacing(4);
+    recentLayout->setSpacing(6);
     recentOuter->addLayout(recentLayout);
 
-    form->addWidget(title);
-    form->addWidget(subtitle);
-    form->addSpacing(6);
-    form->addLayout(modeRow);
+    form->addLayout(headerRow);
+    form->addSpacing(4);
+    form->addWidget(modeSwitch);
     form->addWidget(directFields);
     form->addWidget(relayFields);
     form->addWidget(fieldLabel("共享密钥"));
-    form->addWidget(secretEdit);
-    form->addWidget(showSecret);
+    form->addLayout(secretRow);
     form->addWidget(tlsFields);
     form->addWidget(formError);
     form->addWidget(connectButton);
@@ -189,26 +242,17 @@ ConnectPage::ConnectPage(const AppConfig &seed, QWidget *parent)
     outer->addLayout(row);
     outer->addStretch(1);
 
-    connect(directRadio, &QRadioButton::toggled, this, [this](bool checked) {
-        if (checked)
-        {
-            setMode(true);
-        }
-    });
-    connect(relayRadio, &QRadioButton::toggled, this, [this](bool checked) {
-        if (checked)
-        {
-            setMode(false);
-        }
-    });
+    connect(directTab, &QPushButton::clicked, this, [this]() { setMode(true); });
+    connect(relayTab, &QPushButton::clicked, this, [this]() { setMode(false); });
     connect(connectButton, &QPushButton::clicked, this, &ConnectPage::submitRequested);
     connect(secretEdit, &QLineEdit::returnPressed, this, &ConnectPage::submitRequested);
     connect(hostEdit, &QLineEdit::returnPressed, this, &ConnectPage::submitRequested);
     connect(roomEdit, &QLineEdit::returnPressed, this, &ConnectPage::submitRequested);
-    connect(showSecret, &QCheckBox::toggled, this, [this](bool checked) {
+    connect(toggleSecretBtn, &QPushButton::toggled, this, [this](bool checked) {
         secretEdit->setEchoMode(checked ? QLineEdit::Normal : QLineEdit::Password);
+        toggleSecretBtn->setText(checked ? "隐藏" : "显示");
     });
-    connect(browse, &QPushButton::clicked, this, [this]() {
+    connect(browseCaBtn, &QPushButton::clicked, this, [this]() {
         const QString path = QFileDialog::getOpenFileName(
             this, "选择 CA 证书", {}, "证书 (*.crt *.pem *.cer);;所有文件 (*)");
         if (!path.isEmpty())
@@ -217,17 +261,32 @@ ConnectPage::ConnectPage(const AppConfig &seed, QWidget *parent)
             tlsCheck->setChecked(true);
         }
     });
-    connect(tlsCheck, &QCheckBox::toggled, caEdit, &QLineEdit::setEnabled);
+    connect(tlsCheck, &QCheckBox::toggled, this, [this](bool checked) {
+        caEdit->setEnabled(checked);
+        browseCaBtn->setEnabled(checked);
+    });
+
     caEdit->setEnabled(tlsCheck->isChecked());
-    setMode(directRadio->isChecked());
+    browseCaBtn->setEnabled(tlsCheck->isChecked());
+    setMode(seed.relayHost.empty());
     reloadRecent();
 }
 
 void ConnectPage::setMode(bool direct)
 {
+    directMode = direct;
+    directTab->setChecked(direct);
+    relayTab->setChecked(!direct);
     directFields->setVisible(direct);
     relayFields->setVisible(!direct);
     tlsFields->setVisible(direct);
+    setError({});
+}
+
+void ConnectPage::focusSecret()
+{
+    secretEdit->setFocus();
+    secretEdit->selectAll();
 }
 
 ConnectRequest ConnectPage::readForm() const
@@ -236,10 +295,10 @@ ConnectRequest ConnectPage::readForm() const
     request.secret = secretEdit->text().toStdString();
     if (static_cast<int>(request.secret.size()) < AppConfig::kMinSecretLength)
     {
-        request.error = "共享密钥至少 8 个字符。";
+        request.error = "共享密钥至少需要 8 个字符。";
         return request;
     }
-    if (relayRadio->isChecked())
+    if (!directMode)
     {
         request.useRelay = true;
         request.relayHost = relayHostEdit->text().trimmed().toStdString();
@@ -247,7 +306,7 @@ ConnectRequest ConnectPage::readForm() const
         request.room = roomEdit->text().trimmed().toStdString();
         if (request.relayHost.empty() || request.room.empty())
         {
-            request.error = "中继需要主机和房间名。";
+            request.error = "中继模式需要填写中继主机和房间名。";
         }
         return request;
     }
@@ -258,11 +317,11 @@ ConnectRequest ConnectPage::readForm() const
     request.tlsCa = caEdit->text().trimmed().toStdString();
     if (request.host.empty())
     {
-        request.error = "请填写主机地址。";
+        request.error = "请填写被控端主机地址。";
     }
     else if (request.useTls && request.tlsCa.empty())
     {
-        request.error = "打开 TLS 时需要选择 CA 证书。";
+        request.error = "启用 TLS 时需要选择 CA 证书文件。";
     }
     return request;
 }
@@ -270,6 +329,7 @@ ConnectRequest ConnectPage::readForm() const
 void ConnectPage::setError(const QString &text)
 {
     formError->setText(text);
+    formError->setVisible(!text.trimmed().isEmpty());
 }
 
 void ConnectPage::rememberSuccessful(const ConnectRequest &used)
@@ -289,20 +349,20 @@ void ConnectPage::applyRecent(const RecentTarget &item)
 {
     if (item.useRelay)
     {
-        relayRadio->setChecked(true);
+        setMode(false);
         relayHostEdit->setText(QString::fromStdString(item.host));
         relayPortSpin->setValue(item.port);
         roomEdit->setText(QString::fromStdString(item.room));
     }
     else
     {
-        directRadio->setChecked(true);
+        setMode(true);
         hostEdit->setText(QString::fromStdString(item.host));
         portSpin->setValue(item.port);
         tlsCheck->setChecked(item.useTls);
         caEdit->setText(QString::fromStdString(item.tlsCa));
     }
-    secretEdit->setFocus();
+    focusSecret();
 }
 
 void ConnectPage::reloadRecent()
@@ -319,14 +379,28 @@ void ConnectPage::reloadRecent()
     recentBox->setVisible(!items.empty());
     for (std::size_t index = 0; index < items.size(); ++index)
     {
-        auto *line = new QWidget;
+        auto *line = new QFrame;
+        line->setObjectName("recentRow");
         auto *layout = new QHBoxLayout(line);
-        layout->setContentsMargins(0, 0, 0, 0);
-        auto *pick = new QPushButton(recentTitle(items[index]));
+        layout->setContentsMargins(10, 6, 8, 6);
+        layout->setSpacing(8);
+
+        auto *badge = new QLabel(recentBadgeText(items[index]));
+        badge->setObjectName(items[index].useRelay ? "badgeRelay" : (items[index].useTls ? "badgeTls" : "badgeDirect"));
+        badge->setAlignment(Qt::AlignCenter);
+        badge->setFixedWidth(44);
+
+        auto *pick = new QPushButton(recentAddressText(items[index]));
+        pick->setObjectName("recentPickBtn");
         pick->setCursor(Qt::PointingHandCursor);
-        pick->setStyleSheet("text-align: left; padding: 6px 10px;");
-        auto *remove = new QPushButton("删除");
+
+        auto *remove = new QPushButton("×");
+        remove->setObjectName("recentRemoveBtn");
+        remove->setToolTip("移除该历史记录");
+        remove->setFixedSize(26, 26);
         remove->setCursor(Qt::PointingHandCursor);
+
+        layout->addWidget(badge);
         layout->addWidget(pick, 1);
         layout->addWidget(remove);
         recentLayout->addWidget(line);

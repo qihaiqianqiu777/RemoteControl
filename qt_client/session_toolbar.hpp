@@ -6,8 +6,7 @@ class QComboBox;
 class QLabel;
 class QPushButton;
 
-// 会话顶部的一条工具栏：状态、缩放、统计、画质、全屏、断开。
-// 画质只是请求服务端把码率上限改成这一档，对应 CMD_SET_BITRATE。
+// 会话顶部工具栏：连接状态徽章、码率档位、缩放模式、传文件、统计面板、全屏与断开。
 class SessionToolbar : public QFrame
 {
     Q_OBJECT
@@ -23,6 +22,7 @@ public:
 signals:
     void fitRequested();
     void originalRequested();
+    void sendFileRequested();
     void statsToggled(bool on);
     void fullscreenRequested();
     void disconnectRequested();
@@ -33,6 +33,7 @@ private:
     QLabel *statusText = nullptr;
     QPushButton *fitButton = nullptr;
     QPushButton *originalButton = nullptr;
+    QPushButton *sendFileButton = nullptr;
     QPushButton *statsButton = nullptr;
     QPushButton *fullButton = nullptr;
     QComboBox *qualityBox = nullptr;

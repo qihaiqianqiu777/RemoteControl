@@ -1,8 +1,8 @@
 #include "auth_session.hpp"
-#include "bgra_scale.hpp"
 #include "config.hpp"
 #include "h264_encoder.hpp"
 #include "viewer_hub.hpp"
+#include "win_tray.hpp"
 #include "log.hpp"
 #include "net_discover.hpp"
 #include "protocol.hpp"
@@ -82,6 +82,7 @@ int main(int argc, char **argv)
     {
         Log::warn("remote input injector failed; video will still work");
     }
+    fileReceiver.setBaseDir(config.receiveDir);
 
     SOCKET listenSock = INVALID_SOCKET;
     const bool wantListen = config.relayHost.empty() || config.advertiseDirect;
@@ -146,7 +147,7 @@ int main(int argc, char **argv)
 
     H264Encoder encoder;
     int activeBitrate = config.bitrate;
-    if (!encoder.init(frameWidth, frameHeight, config.fps, activeBitrate))
+    if (!encoder.init(frameWidth, frameHeight, config.fps, activeBitrate, config.hwEncode, capture.getWidth(), capture.getHeight()))
     {
         Log::error("encoder init failed");
         SocketUtils::closeSocket(listenSock);
@@ -155,8 +156,43 @@ int main(int argc, char **argv)
         return 1;
     }
 
+    std::atomic<bool> serverRunning{true};
+
+    // Windows 托盘与开机自启（非 Windows 为空实现）
+    WinServerTray tray;
+    if (config.enableTray)
+    {
+        std::string summary = "端口 " + std::to_string(config.port) + " · 编码 " + encoder.encoderName();
+        if (!config.relayHost.empty())
+        {
+            summary = "中继 " + config.relayHost + "/" + config.room + " · " + encoder.encoderName();
+        }
+        tray.start(
+            summary,
+            []() { return viewerCount(); },
+            [&]() { serverRunning.store(false); });
+    }
+
+    // 剪贴板轮询线程：本机复制文本后自动同步到所有在线观看端
+    std::thread clipboardThread([&serverRunning]() {
+        while (serverRunning.load())
+        {
+            if (hasViewers())
+            {
+                std::string text;
+                if (serverClipboard.pollLocalChange(text))
+                {
+                    broadcast(CMD_CLIPBOARD_TEXT, std::vector<char>(text.begin(), text.end()));
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        }
+    });
+
     const auto frameInterval = std::chrono::milliseconds(std::max(1, 1000 / config.fps));
-    BgraScaler scaler;
+    const auto heartbeatInterval = std::chrono::milliseconds(1500);
+    auto lastHeartbeatTime = std::chrono::steady_clock::now();
+
     std::atomic<int> infoCaptureW{capture.getWidth()};
     std::atomic<int> infoCaptureH{capture.getHeight()};
     std::atomic<int> infoFrameW{frameWidth};
@@ -173,7 +209,7 @@ int main(int argc, char **argv)
                                      const std::string candidate = config.advertiseDirect && listenSock != INVALID_SOCKET
                                                                        ? NetDiscover::primaryIPv4() + ":" + std::to_string(config.port)
                                                                        : std::string();
-                                     while (true)
+                                     while (serverRunning.load())
                                      {
                                          const SOCKET control = SocketUtils::createTcpSocket();
                                          if (control == INVALID_SOCKET ||
@@ -186,7 +222,7 @@ int main(int argc, char **argv)
                                          }
                                          SocketUtils::setRecvTimeout(control, 0);
                                          Log::info("relay control connected");
-                                         while (true)
+                                         while (serverRunning.load())
                                          {
                                              Packet packet;
                                              if (!SocketUtils::recvPacket(control, packet))
@@ -229,13 +265,14 @@ int main(int argc, char **argv)
 
                                  if (listenSock == INVALID_SOCKET)
                                  {
-                                     while (true)
+                                     while (serverRunning.load())
                                      {
                                          std::this_thread::sleep_for(std::chrono::seconds(1));
                                      }
+                                     return;
                                  }
 
-                                 while (true)
+                                 while (serverRunning.load())
                                  {
                                      const SOCKET sock = SocketUtils::acceptClient(listenSock);
                                      if (sock == INVALID_SOCKET)
@@ -266,8 +303,7 @@ int main(int argc, char **argv)
     acceptThread.detach();
 
     // 采集和编码只有一份。多个观看端共用同一路码流。
-    // 编码器有自己的帧状态，Windows 上 DXGI 也只能有一个消费者，所以不给每个客户端单独抓屏。
-    while (true)
+    while (serverRunning.load())
     {
         if (!hasViewers())
         {
@@ -286,7 +322,11 @@ int main(int argc, char **argv)
             if (!capture.initByCursorMonitor())
             {
                 Log::error("capture reinit failed");
-                broadcast(CMD_HEARTBEAT, {});
+                if (frameStart - lastHeartbeatTime >= heartbeatInterval)
+                {
+                    broadcast(CMD_HEARTBEAT, {});
+                    lastHeartbeatTime = frameStart;
+                }
                 continue;
             }
             int newWidth = 0;
@@ -298,7 +338,7 @@ int main(int argc, char **argv)
             infoCaptureH.store(capture.getHeight());
             infoFrameW.store(frameWidth);
             infoFrameH.store(frameHeight);
-            encoder.init(frameWidth, frameHeight, config.fps, activeBitrate);
+            encoder.init(frameWidth, frameHeight, config.fps, activeBitrate, config.hwEncode, capture.getWidth(), capture.getHeight());
             broadcast(CMD_STREAM_INFO, streamInfoBody(capture.getWidth(), capture.getHeight(), frameWidth, frameHeight));
             continue;
         }
@@ -306,7 +346,12 @@ int main(int argc, char **argv)
         const bool haveFrame = status == CaptureStatus::Frame && !pixels.empty() && !capture.isBlackFrame(pixels);
         if (!haveFrame)
         {
-            broadcast(CMD_HEARTBEAT, {});
+            // 静止画面按 1.5s 降频发送心跳，避免空跑刷包
+            if (frameStart - lastHeartbeatTime >= heartbeatInterval)
+            {
+                broadcast(CMD_HEARTBEAT, {});
+                lastHeartbeatTime = frameStart;
+            }
             const auto elapsed = std::chrono::steady_clock::now() - frameStart;
             if (elapsed < frameInterval)
             {
@@ -315,22 +360,11 @@ int main(int argc, char **argv)
             continue;
         }
 
-        std::vector<unsigned char> frame;
-        if (frameWidth == capture.getWidth() && frameHeight == capture.getHeight())
-        {
-            frame.swap(pixels);
-        }
-        else if (!scaler.scale(pixels.data(), capture.getWidth(), capture.getHeight(), frameWidth, frameHeight, frame))
-        {
-            Log::error("scale failed");
-            continue;
-        }
-
         const int ceiling = requestedBitrate.load() >= 100000 ? requestedBitrate.load() : config.bitrate;
         if (activeBitrate > ceiling)
         {
             activeBitrate = ceiling;
-            encoder.init(frameWidth, frameHeight, config.fps, activeBitrate);
+            encoder.setBitrate(activeBitrate);
         }
 
         std::vector<EncodedPacket> packets;
@@ -338,51 +372,74 @@ int main(int argc, char **argv)
         {
             encoder.requestKeyframe();
         }
-        if (!encoder.encodeBgraFrame(frame, packets))
+        // 缩放与色彩转换已合并在 encoder 内部的 sws_scale 中一步完成
+        if (!encoder.encodeBgraFrame(pixels, packets))
         {
             Log::error("encode failed");
             continue;
         }
 
-        const auto sendStart = std::chrono::steady_clock::now();
+        BroadcastStats aggStats;
         for (const EncodedPacket &pkt : packets)
         {
             const int32_t flags = pkt.keyframe ? Protocol::kVideoFlagKeyframe : 0;
-            broadcast(
-                CMD_VIDEO_PACKET,
-                Protocol::makeVideoBody(pkt.pts, pkt.timeBaseNum, pkt.timeBaseDen, flags, pkt.data.data(), pkt.data.size()));
+            const BroadcastStats s = broadcastVideo(
+                Protocol::makeVideoBody(pkt.pts, pkt.timeBaseNum, pkt.timeBaseDen, flags, pkt.data.data(), pkt.data.size()),
+                pkt.keyframe);
+            aggStats.activeViewers = std::max(aggStats.activeViewers, s.activeViewers);
+            aggStats.congestedViewers = std::max(aggStats.congestedViewers, s.congestedViewers);
+            aggStats.droppedViewers = std::max(aggStats.droppedViewers, s.droppedViewers);
+            aggStats.maxQueueDepth = std::max(aggStats.maxQueueDepth, s.maxQueueDepth);
         }
-        const auto sendTime = std::chrono::steady_clock::now() - sendStart;
-        if (sendTime > frameInterval)
+        lastHeartbeatTime = frameStart;
+
+        const bool congested = (aggStats.droppedViewers > 0) || (aggStats.congestedViewers > 0);
+        if (congested)
         {
             ++slowStreak;
             fastStreak = 0;
         }
-        else if (sendTime < frameInterval / 2)
+        else if (aggStats.activeViewers > 0 && aggStats.maxQueueDepth <= 1)
         {
             ++fastStreak;
             slowStreak = 0;
         }
+        else
+        {
+            slowStreak = 0;
+            fastStreak = 0;
+        }
+
         if (slowStreak >= 3 && activeBitrate > 200000)
         {
             activeBitrate = std::max(200000, activeBitrate * 3 / 4);
             slowStreak = 0;
-            encoder.init(frameWidth, frameHeight, config.fps, activeBitrate);
-            Log::info("congestion, bitrate " + std::to_string(activeBitrate));
+            encoder.setBitrate(activeBitrate);
+            Log::info("congestion (queue=" + std::to_string(aggStats.maxQueueDepth) +
+                      "), bitrate " + std::to_string(activeBitrate));
         }
-        else if (fastStreak >= 20 && activeBitrate < ceiling)
+        else if (fastStreak >= 30 && activeBitrate < ceiling)
         {
             activeBitrate = std::min(ceiling, std::max(activeBitrate + 100000, activeBitrate * 5 / 4));
             fastStreak = 0;
-            encoder.init(frameWidth, frameHeight, config.fps, activeBitrate);
+            encoder.setBitrate(activeBitrate);
             Log::info("link recovered, bitrate " + std::to_string(activeBitrate));
         }
 
-        // 帧间隔扣掉本轮已经花掉的时间。没有客户端时上面已经在等，这里只补齐这一帧剩下的时间。
         const auto elapsed = std::chrono::steady_clock::now() - frameStart;
         if (elapsed < frameInterval)
         {
             std::this_thread::sleep_for(frameInterval - elapsed);
         }
     }
+
+    tray.stop();
+    if (clipboardThread.joinable())
+    {
+        clipboardThread.join();
+    }
+    SocketUtils::closeSocket(listenSock);
+    injector.shutdown();
+    SocketUtils::cleanup();
+    return 0;
 }

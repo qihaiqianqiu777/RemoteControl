@@ -68,6 +68,11 @@ enum Cmd
     CMD_MOUSE_BUTTON = 301,   // 1 左 2 中 3 右，以及按下或松开
     CMD_MOUSE_WHEEL = 302,
     CMD_KEY = 303,            // Qt 键值、按下或松开，可选第三个 int32 是修饰位（小键盘）
+    CMD_CLIPBOARD_TEXT = 400, // 双向 UTF-8 文本剪贴板同步
+    CMD_FILE_BEGIN = 410,     // uint32 transferId + uint64 totalSize + UTF-8 basename
+    CMD_FILE_CHUNK = 411,     // uint32 transferId + 分片数据
+    CMD_FILE_END = 412,       // uint32 transferId
+    CMD_FILE_ACK = 413,       // uint32 transferId + int32 status (0=ok) + UTF-8 message
     CMD_DISCONNECT = 600
 };
 
@@ -84,6 +89,8 @@ class Protocol
 public:
     static constexpr int MAGIC = 0x55AA77CC;
     static constexpr int kMaxBodyLen = 40 * 1024 * 1024;
+    static constexpr std::size_t kMaxClipboardBytes = 256 * 1024;
+    static constexpr std::size_t kFileChunkBytes = 64 * 1024;
     static constexpr int32_t kVideoFlagKeyframe = 1;
     static constexpr std::size_t kAuthTokenLen = 32;
 
@@ -145,6 +152,96 @@ public:
 
         h264 = body.data() + sizeof(VideoPacketMeta);
         h264Len = body.size() - sizeof(VideoPacketMeta);
+        return true;
+    }
+
+    static std::vector<char> makeFileBeginBody(uint32_t transferId, uint64_t totalSize, const std::string &fileName)
+    {
+        std::vector<char> body(sizeof(uint32_t) + sizeof(uint64_t) + fileName.size());
+        std::memcpy(body.data(), &transferId, sizeof(uint32_t));
+        std::memcpy(body.data() + sizeof(uint32_t), &totalSize, sizeof(uint64_t));
+        if (!fileName.empty())
+        {
+            std::memcpy(body.data() + sizeof(uint32_t) + sizeof(uint64_t), fileName.data(), fileName.size());
+        }
+        return body;
+    }
+
+    static bool parseFileBeginBody(const std::vector<char> &body, uint32_t &transferId, uint64_t &totalSize, std::string &fileName)
+    {
+        constexpr std::size_t kHeaderSize = sizeof(uint32_t) + sizeof(uint64_t);
+        if (body.size() <= kHeaderSize)
+        {
+            return false;
+        }
+        std::memcpy(&transferId, body.data(), sizeof(uint32_t));
+        std::memcpy(&totalSize, body.data() + sizeof(uint32_t), sizeof(uint64_t));
+        fileName.assign(body.data() + kHeaderSize, body.size() - kHeaderSize);
+        return !fileName.empty();
+    }
+
+    static std::vector<char> makeFileChunkBody(uint32_t transferId, const char *data, std::size_t len)
+    {
+        std::vector<char> body(sizeof(uint32_t) + len);
+        std::memcpy(body.data(), &transferId, sizeof(uint32_t));
+        if (data != nullptr && len > 0)
+        {
+            std::memcpy(body.data() + sizeof(uint32_t), data, len);
+        }
+        return body;
+    }
+
+    static bool parseFileChunkBody(const std::vector<char> &body, uint32_t &transferId, const char *&data, std::size_t &len)
+    {
+        if (body.size() < sizeof(uint32_t))
+        {
+            return false;
+        }
+        std::memcpy(&transferId, body.data(), sizeof(uint32_t));
+        data = body.data() + sizeof(uint32_t);
+        len = body.size() - sizeof(uint32_t);
+        return true;
+    }
+
+    static std::vector<char> makeFileEndBody(uint32_t transferId)
+    {
+        std::vector<char> body(sizeof(uint32_t));
+        std::memcpy(body.data(), &transferId, sizeof(uint32_t));
+        return body;
+    }
+
+    static bool parseFileEndBody(const std::vector<char> &body, uint32_t &transferId)
+    {
+        if (body.size() < sizeof(uint32_t))
+        {
+            return false;
+        }
+        std::memcpy(&transferId, body.data(), sizeof(uint32_t));
+        return true;
+    }
+
+    static std::vector<char> makeFileAckBody(uint32_t transferId, int32_t status, const std::string &message)
+    {
+        std::vector<char> body(sizeof(uint32_t) + sizeof(int32_t) + message.size());
+        std::memcpy(body.data(), &transferId, sizeof(uint32_t));
+        std::memcpy(body.data() + sizeof(uint32_t), &status, sizeof(int32_t));
+        if (!message.empty())
+        {
+            std::memcpy(body.data() + sizeof(uint32_t) + sizeof(int32_t), message.data(), message.size());
+        }
+        return body;
+    }
+
+    static bool parseFileAckBody(const std::vector<char> &body, uint32_t &transferId, int32_t &status, std::string &message)
+    {
+        constexpr std::size_t kHeaderSize = sizeof(uint32_t) + sizeof(int32_t);
+        if (body.size() < kHeaderSize)
+        {
+            return false;
+        }
+        std::memcpy(&transferId, body.data(), sizeof(uint32_t));
+        std::memcpy(&status, body.data() + sizeof(uint32_t), sizeof(int32_t));
+        message.assign(body.data() + kHeaderSize, body.size() - kHeaderSize);
         return true;
     }
 

@@ -18,12 +18,23 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
+#if defined(_WIN32)
+#include <winsock2.h>
+#else
+#include <poll.h>
+#include <sys/socket.h>
+#endif
+
+namespace
+{
 
 constexpr int kRoleHostControl = 1;
 constexpr int kRoleViewer = 2;
 constexpr int kRoleHostData = 3;
+constexpr int kHostControlHeartbeatMs = 15000;
 
 struct Hello
 {
@@ -52,7 +63,43 @@ struct Room
 };
 
 std::mutex roomsMu;
-std::map<std::string, Room> rooms;
+std::map<std::string, std::shared_ptr<Room>> rooms;
+
+std::shared_ptr<Room> getOrCreateRoomLocked(const std::string &name)
+{
+    auto it = rooms.find(name);
+    if (it != rooms.end())
+    {
+        return it->second;
+    }
+    auto created = std::make_shared<Room>();
+    rooms.emplace(name, created);
+    return created;
+}
+
+void cleanupRoomIfIdleLocked(const std::string &name)
+{
+    auto it = rooms.find(name);
+    if (it != rooms.end() && it->second->hostControl == INVALID_SOCKET && it->second->waiting.empty())
+    {
+        rooms.erase(it);
+    }
+}
+
+int pollReadable(SOCKET sock, int timeoutMs)
+{
+#if defined(_WIN32)
+    WSAPOLLFD pfd{};
+    pfd.fd = sock;
+    pfd.events = POLLRDNORM;
+    return WSAPoll(&pfd, 1, timeoutMs);
+#else
+    pollfd pfd{};
+    pfd.fd = sock;
+    pfd.events = POLLIN;
+    return poll(&pfd, 1, timeoutMs);
+#endif
+}
 
 bool readHello(SOCKET sock, Hello &hello)
 {
@@ -131,55 +178,94 @@ void bridge(SOCKET host, SOCKET viewer, const std::string &room, uint32_t sessio
     Log::info("relay session closed " + std::to_string(session));
 }
 
-bool sendToHost(Room &room, int cmd, const std::vector<char> &body)
+bool sendToHost(Room &room, SOCKET expectedSock, int cmd, const std::vector<char> &body)
 {
     std::lock_guard<std::mutex> lock(room.sendMu);
-    if (room.hostControl == INVALID_SOCKET)
+    if (room.hostControl == INVALID_SOCKET || (expectedSock != INVALID_SOCKET && room.hostControl != expectedSock))
     {
         return false;
     }
     return SocketUtils::sendPacket(room.hostControl, cmd, body);
 }
 
+std::vector<char> makeAttachBody(uint32_t session, const std::string &candidate)
+{
+    std::vector<char> body(4 + candidate.size());
+    std::memcpy(body.data(), &session, 4);
+    if (!candidate.empty())
+    {
+        std::memcpy(body.data() + 4, candidate.data(), candidate.size());
+    }
+    return body;
+}
+
 void hostControl(SOCKET sock, const Hello &hello)
 {
+    std::shared_ptr<Room> room;
+    std::vector<std::vector<char>> pendingAttaches;
+
     {
         std::lock_guard<std::mutex> lock(roomsMu);
-        Room &room = rooms[hello.room];
-        if (room.hostControl != INVALID_SOCKET)
+        room = getOrCreateRoomLocked(hello.room);
+        if (room->hostControl != INVALID_SOCKET)
         {
             Log::warn("relay room already has a host: " + hello.room);
             SocketUtils::closeSocket(sock);
             return;
         }
-        room.hostControl = sock;
-        room.candidate = hello.candidate;
-        for (const auto &item : room.waiting)
+        room->hostControl = sock;
+        room->candidate = hello.candidate;
+        pendingAttaches.reserve(room->waiting.size());
+        for (const auto &item : room->waiting)
         {
-            std::vector<char> body(4 + room.candidate.size());
-            std::memcpy(body.data(), &item.first, 4);
-            if (!room.candidate.empty())
-            {
-                std::memcpy(body.data() + 4, room.candidate.data(), room.candidate.size());
-            }
-            sendToHost(room, CMD_RELAY_ATTACH, body);
+            pendingAttaches.push_back(makeAttachBody(item.first, room->candidate));
         }
     }
-    Log::info("host control connected for room " + hello.room);
-    SocketUtils::setRecvTimeout(sock, 0);
-    while (true)
+
+    // 解锁全局 roomsMu 后再发包，避免单个慢主机阻塞所有房间
+    for (const auto &attach : pendingAttaches)
     {
-        Packet packet;
-        if (!SocketUtils::recvPacket(sock, packet))
+        if (!sendToHost(*room, sock, CMD_RELAY_ATTACH, attach))
         {
             break;
         }
     }
-    std::lock_guard<std::mutex> lock(roomsMu);
-    Room &room = rooms[hello.room];
-    if (room.hostControl == sock)
+
+    Log::info("host control connected for room " + hello.room);
+    SocketUtils::setRecvTimeout(sock, kHostControlHeartbeatMs);
+    SocketUtils::setSendTimeout(sock, 5000);
+
+    while (true)
     {
-        room.hostControl = INVALID_SOCKET;
+        Packet packet;
+        const IoStatus st = SocketUtils::recvPacketStatus(sock, packet, nullptr, false);
+        if (st == IoStatus::Ok)
+        {
+            continue;
+        }
+        if (st == IoStatus::Timeout)
+        {
+            // 定期探测主机控制连接是否仍存活，避免半开连接永久霸占房间
+            if (!sendToHost(*room, sock, CMD_HEARTBEAT, {}))
+            {
+                Log::warn("host control heartbeat failed for room " + hello.room);
+                break;
+            }
+            continue;
+        }
+        break;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(roomsMu);
+        {
+            std::lock_guard<std::mutex> sendLock(room->sendMu);
+            if (room->hostControl == sock)
+            {
+                room->hostControl = INVALID_SOCKET;
+            }
+        }
+        cleanupRoomIfIdleLocked(hello.room);
     }
     SocketUtils::closeSocket(sock);
     Log::info("host control closed for room " + hello.room);
@@ -187,36 +273,42 @@ void hostControl(SOCKET sock, const Hello &hello)
 
 void viewerSession(SOCKET sock, const Hello &hello)
 {
-    std::shared_ptr<PendingSession> pending = std::make_shared<PendingSession>();
+    auto pending = std::make_shared<PendingSession>();
     pending->viewer = sock;
+
+    std::shared_ptr<Room> room;
     uint32_t session = 0;
     std::string candidate;
+    bool notifyHost = false;
+
     {
         std::lock_guard<std::mutex> lock(roomsMu);
-        Room &room = rooms[hello.room];
-        session = room.nextId++;
-        room.waiting[session] = pending;
-        candidate = room.candidate;
-        std::vector<char> attach(4 + candidate.size());
-        std::memcpy(attach.data(), &session, 4);
-        if (!candidate.empty())
-        {
-            std::memcpy(attach.data() + 4, candidate.data(), candidate.size());
-        }
-        if (room.hostControl != INVALID_SOCKET && !sendToHost(room, CMD_RELAY_ATTACH, attach))
+        room = getOrCreateRoomLocked(hello.room);
+        session = room->nextId++;
+        room->waiting[session] = pending;
+        candidate = room->candidate;
+        notifyHost = (room->hostControl != INVALID_SOCKET);
+    }
+
+    auto eraseWaiting = [&]() {
+        std::lock_guard<std::mutex> lock(roomsMu);
+        room->waiting.erase(session);
+        cleanupRoomIfIdleLocked(hello.room);
+    };
+
+    if (notifyHost)
+    {
+        if (!sendToHost(*room, INVALID_SOCKET, CMD_RELAY_ATTACH, makeAttachBody(session, candidate)))
         {
             Log::warn("failed to notify host about a viewer");
         }
     }
 
-    std::vector<char> notice(4 + candidate.size());
-    std::memcpy(notice.data(), &session, 4);
-    if (!candidate.empty())
-    {
-        std::memcpy(notice.data() + 4, candidate.data(), candidate.size());
-    }
+    const std::vector<char> notice = makeAttachBody(session, candidate);
     if (!SocketUtils::sendPacket(sock, CMD_RELAY_CANDIDATE, notice))
     {
+        pending->cancelled = true;
+        eraseWaiting();
         SocketUtils::closeSocket(sock);
         return;
     }
@@ -225,17 +317,12 @@ void viewerSession(SOCKET sock, const Hello &hello)
     const auto decisionDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
     while (!pending->cancelled && !proceed && std::chrono::steady_clock::now() < decisionDeadline)
     {
-        fd_set fds;
-        FD_ZERO(&fds);
-        FD_SET(sock, &fds);
-        timeval tv{};
-        tv.tv_sec = 0;
-        tv.tv_usec = 200000;
-#if defined(_WIN32)
-        const int ready = select(0, &fds, nullptr, nullptr, &tv);
-#else
-        const int ready = select(static_cast<int>(sock) + 1, &fds, nullptr, nullptr, &tv);
-#endif
+        const int ready = pollReadable(sock, 200);
+        if (ready < 0)
+        {
+            pending->cancelled = true;
+            break;
+        }
         if (ready > 0)
         {
             Packet packet;
@@ -260,31 +347,37 @@ void viewerSession(SOCKET sock, const Hello &hello)
         pending->cancelled = true;
     }
 
-    SOCKET hostData = INVALID_SOCKET;
+    SOCKET hostDataSock = INVALID_SOCKET;
     const auto dataDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (proceed && !pending->cancelled && hostData == INVALID_SOCKET &&
+    while (proceed && !pending->cancelled && hostDataSock == INVALID_SOCKET &&
            std::chrono::steady_clock::now() < dataDeadline)
     {
         std::unique_lock<std::mutex> lock(pending->mu);
         pending->cv.wait_for(lock, std::chrono::milliseconds(200));
-        hostData = pending->hostData;
+        hostDataSock = pending->hostData;
     }
 
-    {
-        std::lock_guard<std::mutex> lock(roomsMu);
-        rooms[hello.room].waiting.erase(session);
-    }
-    if (pending->cancelled || hostData == INVALID_SOCKET)
+    eraseWaiting();
+
+    if (pending->cancelled || hostDataSock == INVALID_SOCKET)
     {
         SocketUtils::closeSocket(sock);
-        if (hostData != INVALID_SOCKET)
+        SOCKET leftover = INVALID_SOCKET;
         {
-            SocketUtils::closeSocket(hostData);
+            std::lock_guard<std::mutex> lock(pending->mu);
+            pending->cancelled = true;
+            leftover = pending->hostData;
+            pending->hostData = INVALID_SOCKET;
+        }
+        if (leftover != INVALID_SOCKET)
+        {
+            SocketUtils::closeSocket(leftover);
         }
         Log::info("relay viewer left before bridge, session " + std::to_string(session));
         return;
     }
-    bridge(hostData, sock, hello.room, session);
+
+    bridge(hostDataSock, sock, hello.room, session);
 }
 
 void hostData(SOCKET sock, const Hello &hello)
@@ -292,14 +385,14 @@ void hostData(SOCKET sock, const Hello &hello)
     std::shared_ptr<PendingSession> pending;
     {
         std::lock_guard<std::mutex> lock(roomsMu);
-        auto room = rooms.find(hello.room);
-        if (room == rooms.end())
+        auto roomIt = rooms.find(hello.room);
+        if (roomIt == rooms.end())
         {
             SocketUtils::closeSocket(sock);
             return;
         }
-        auto found = room->second.waiting.find(hello.session);
-        if (found == room->second.waiting.end() || found->second->cancelled)
+        auto found = roomIt->second->waiting.find(hello.session);
+        if (found == roomIt->second->waiting.end() || found->second->cancelled)
         {
             SocketUtils::closeSocket(sock);
             return;
@@ -308,8 +401,9 @@ void hostData(SOCKET sock, const Hello &hello)
     }
     {
         std::lock_guard<std::mutex> lock(pending->mu);
-        if (pending->cancelled)
+        if (pending->cancelled || pending->hostData != INVALID_SOCKET)
         {
+            // 已取消或重复 session 时关闭多余连接，防止 fd 泄漏
             SocketUtils::closeSocket(sock);
             return;
         }
@@ -318,6 +412,7 @@ void hostData(SOCKET sock, const Hello &hello)
     pending->cv.notify_all();
 }
 
+} // namespace
 
 void handleRelayClient(SOCKET sock)
 {
@@ -341,4 +436,3 @@ void handleRelayClient(SOCKET sock)
         hostData(sock, hello);
     }
 }
-

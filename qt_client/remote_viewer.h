@@ -12,6 +12,8 @@
 #endif
 
 #include <QWidget>
+#include <QDragEnterEvent>
+#include <QDropEvent>
 #include <QImage>
 #include <QString>
 #include <QElapsedTimer>
@@ -22,9 +24,14 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <initializer_list>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "config.hpp"
 #include "connect_page.hpp"
@@ -33,14 +40,13 @@
 #include "socket_utils.hpp"
 #include "stream_crypto.hpp"
 
-#include <cstdint>
-#include <initializer_list>
-#include <vector>
-
+class QFrame;
 class QLabel;
+class QPushButton;
 class QScrollArea;
 class QShortcut;
 class QStackedWidget;
+class QTimer;
 class SessionToolbar;
 
 class RemoteViewer : public QWidget
@@ -57,14 +63,17 @@ public:
 private slots:
     void updateFrame(const QByteArray &imageData);
     void updateVideoFrame(QImage image, int compressedBytes);
+    void drainPendingFrame();
     void setConnectionStatus(QString status);
     void onConnectClicked();
     void onDisconnectClicked();
     void onFitClicked();
     void onOriginalClicked();
+    void onSendFileClicked();
     void onStatsToggled(bool checked);
     void onFullscreenToggled();
     void onBitrateSelected(int bitsPerSecond);
+    void onLocalClipboardChanged();
 
 private:
     enum class SessionResult
@@ -74,6 +83,12 @@ private:
         AuthFailed
     };
 
+    struct QueuedCommand
+    {
+        int cmd = 0;
+        std::vector<char> body;
+    };
+
     void buildUi();
     QWidget *buildSessionPage();
     void showConnectPage();
@@ -81,13 +96,18 @@ private:
     void rememberRequestFromConfig();
     void applyScaleMode();
     void positionChrome();
-    void setOverlay(bool visible, const QString &text);
+    void setOverlay(bool visible, const QString &title, const QString &detail = {}, bool showBackButton = false);
+    void showToast(const QString &text, int durationMs = 4000);
+    void applyRemoteClipboard(const QString &text);
+    void uploadFile(const QString &localPath);
     void updateInfoLabel();
     void present(const QImage &image);
     void accountFrame(int byteSize);
     void postStatus(const QString &status);
     void sleepInterruptible(int milliseconds);
     void closeCurrentSocket();
+    void clearSendQueue();
+    void sendLoop();
     void stopSession();
     bool mapToCapture(QPointF pos, int &x, int &y) const;
     void sendCommand(int cmd, const std::vector<char> &body);
@@ -97,6 +117,8 @@ private:
     void handleViewportMouse(QMouseEvent *event, bool press, bool release);
     bool eventFilter(QObject *watched, QEvent *event) override;
     void resizeEvent(QResizeEvent *event) override;
+    void dragEnterEvent(QDragEnterEvent *event) override;
+    void dropEvent(QDropEvent *event) override;
     void keyPressEvent(QKeyEvent *event) override;
     void keyReleaseEvent(QKeyEvent *event) override;
     void pace(const VideoPacketMeta &meta);
@@ -109,12 +131,30 @@ private:
     SOCKET serverSock = INVALID_SOCKET;
 
     std::thread recvThread;
+    std::thread sendThread;
+    std::thread uploadThread;
+    std::mutex sendQueueMu;
+    std::condition_variable sendQueueCv;
+    std::deque<QueuedCommand> sendQueue;
     std::atomic<bool> running{false};
+    std::atomic<bool> uploadingFile{false};
+    std::atomic<uint32_t> nextTransferId{1};
     H264Decoder decoder;
+
+    // 单槽最新帧机制：避免解码快于渲染时主线程事件队列无限堆积
+    std::mutex latestFrameMu;
+    QImage latestPendingFrame;
+    int latestPendingBytes = 0;
+    bool hasLatestPendingFrame = false;
+    std::atomic<bool> frameDrainScheduled{false};
+
+    QString lastRemoteClipboard;
 
     QElapsedTimer fpsTimer;
     int fpsFrameCount = 0;
     double currentFps = 0.0;
+    long long windowBytes = 0;
+    double currentKbps = 0.0;
 
     long long totalFrameCount = 0;
     int lastFrameSize = 0;
@@ -139,7 +179,13 @@ private:
     QScrollArea *scroll = nullptr;
     QLabel *imageLabel = nullptr;
     QLabel *infoLabel = nullptr;
-    QLabel *overlayLabel = nullptr;
+    QLabel *toastLabel = nullptr;
+    QTimer *toastTimer = nullptr;
+    QWidget *overlayWidget = nullptr;
+    QFrame *overlayCard = nullptr;
+    QLabel *overlayTitle = nullptr;
+    QLabel *overlayDetail = nullptr;
+    QPushButton *overlayBackButton = nullptr;
     QShortcut *escShortcut = nullptr;
     ConnectRequest lastRequest;
     bool notedRecent = false;

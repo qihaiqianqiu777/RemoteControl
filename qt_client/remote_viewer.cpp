@@ -1,4 +1,4 @@
-// 窗口本身：连接页、会话页、缩放和统计。
+// 窗口本身：连接页、会话页、缩放、剪贴板同步、文件拖放上传与统计 HUD。
 // 收发包在 remote_viewer_session.cpp，键鼠在 remote_viewer_input.cpp。
 #include "remote_viewer.h"
 
@@ -10,13 +10,20 @@
 #include "tls_io.hpp"
 #endif
 
+#include <QApplication>
+#include <QClipboard>
+#include <QFileDialog>
 #include <QFrame>
 #include <QLabel>
 #include <QMetaObject>
+#include <QMimeData>
 #include <QPixmap>
+#include <QPushButton>
 #include <QScrollArea>
 #include <QShortcut>
 #include <QStackedWidget>
+#include <QTimer>
+#include <QUrl>
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -28,7 +35,6 @@
 
 namespace
 {
-
 
 QShortcut *sessionShortcut(QWidget *parent, const QKeySequence &keys, const std::function<void()> &fn)
 {
@@ -46,11 +52,17 @@ RemoteViewer::RemoteViewer(const AppConfig &config, QWidget *parent)
 {
     buildUi();
     setWindowTitle("RemoteControl");
-    resize(1080, 680);
-    setMinimumSize(760, 520);
+    resize(1120, 720);
+    setMinimumSize(780, 540);
+    setAcceptDrops(true);
     fpsTimer.start();
     setFocusPolicy(Qt::StrongFocus);
     updateInfoLabel();
+
+    if (QClipboard *cb = QApplication::clipboard())
+    {
+        connect(cb, &QClipboard::dataChanged, this, &RemoteViewer::onLocalClipboardChanged);
+    }
 
     if (!decoder.init())
     {
@@ -66,36 +78,70 @@ RemoteViewer::~RemoteViewer()
 void RemoteViewer::buildUi()
 {
     setStyleSheet(
-        "QWidget { color: #e8edf7; font-size: 14px; }"
-        "QWidget#connectPage, QWidget#sessionPage { background: #141820; }"
-        "QFrame#connectCard { background: #222836; border: 1px solid #31384a; border-radius: 18px; }"
-        "QFrame#toolbar { background: #1b2130; border: none; border-bottom: 1px solid #2c3344; }"
-        "QLabel#appTitle { font-size: 26px; font-weight: 700; background: transparent; }"
-        "QLabel#appSubtitle, QLabel#hintLabel { color: #a7b0c3; background: transparent; }"
-        "QLabel#fieldLabel { color: #c5cedf; background: transparent; font-size: 12px; }"
-        "QLabel#formError { color: #ff8f8f; background: transparent; }"
-        "QLabel#statusText { background: transparent; }"
+        "QWidget { color: #e8edf7; font-family: 'Segoe UI', 'Microsoft YaHei UI', 'PingFang SC', sans-serif; font-size: 13px; }"
+        "QWidget#connectPage, QWidget#sessionPage { background: #0f131a; }"
+        "QFrame#connectCard { background: #181e2a; border: 1px solid #283144; border-radius: 18px; }"
+        "QFrame#subPanel { background: #121722; border: 1px solid #252e40; border-radius: 10px; }"
+        "QFrame#segmentedSwitch { background: #111620; border: 1px solid #263042; border-radius: 10px; }"
+        "QFrame#toolbar { background: #141924; border: none; border-bottom: 1px solid #242d3e; }"
+        "QFrame#statusPill { background: #1c2434; border: 1px solid #2b3549; border-radius: 14px; }"
+        "QFrame#toolbarGroup { background: #111620; border: 1px solid #263042; border-radius: 9px; }"
+        "QFrame#recentRow { background: #131823; border: 1px solid #232c3d; border-radius: 10px; }"
+        "QFrame#recentRow:hover { border-color: #364561; background: #171e2c; }"
+        "QLabel#logoBadge { background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #3b82f6, stop:1 #2563eb);"
+        "  color: #ffffff; font-size: 16px; font-weight: 700; border-radius: 12px; }"
+        "QLabel#appTitle { font-size: 22px; font-weight: 700; color: #f8fafc; background: transparent; }"
+        "QLabel#appSubtitle, QLabel#hintLabel { color: #8f9bb3; font-size: 12px; background: transparent; }"
+        "QLabel#fieldLabel { color: #b7c2d6; background: transparent; font-size: 12px; font-weight: 600; }"
+        "QLabel#formError { color: #fca5a5; background: rgba(153, 27, 27, 85); border: 1px solid rgba(248, 113, 113, 110);"
+        "  border-radius: 8px; padding: 8px 10px; font-size: 12px; }"
+        "QLabel#statusText { color: #e2e8f0; font-size: 12px; font-weight: 600; background: transparent; }"
         "QLabel#remoteImage { background: #05070b; }"
-        "QLabel#sessionOverlay { background-color: rgba(8, 10, 16, 210); color: white; font-size: 20px; }"
-        "QLabel#infoLabel { background-color: rgba(0, 0, 0, 170); color: white; border-radius: 8px; padding: 10px; }"
+        "QLabel#infoLabel { background-color: rgba(12, 16, 24, 200); color: #e2e8f0; border: 1px solid rgba(71, 85, 105, 120);"
+        "  border-radius: 10px; padding: 10px 12px; font-family: 'Cascadia Mono', 'Consolas', monospace; font-size: 12px; }"
+        "QLabel#toastLabel { background-color: rgba(20, 28, 42, 230); color: #f8fafc; border: 1px solid #3b82f6;"
+        "  border-radius: 10px; padding: 8px 16px; font-size: 13px; font-weight: 500; }"
+        "QWidget#overlayBackdrop { background-color: rgba(7, 10, 16, 205); }"
+        "QFrame#overlayCard { background: #181f2c; border: 1px solid #2d384d; border-radius: 16px; }"
+        "QLabel#overlayTitle { font-size: 18px; font-weight: 700; color: #f8fafc; background: transparent; }"
+        "QLabel#overlayDetail { font-size: 13px; color: #9aa7bd; background: transparent; }"
+        "QLabel#badgeDirect { background: rgba(37, 99, 235, 65); color: #93c5fd; border-radius: 6px; padding: 2px 6px; font-size: 11px; font-weight: 600; }"
+        "QLabel#badgeRelay { background: rgba(147, 51, 234, 65); color: #d8b4fe; border-radius: 6px; padding: 2px 6px; font-size: 11px; font-weight: 600; }"
+        "QLabel#badgeTls { background: rgba(16, 185, 129, 65); color: #6ee7b7; border-radius: 6px; padding: 2px 6px; font-size: 11px; font-weight: 600; }"
         "QLineEdit, QSpinBox {"
-        "  background: #121722; color: #f4f7fb; border: 1px solid #3a4256;"
-        "  border-radius: 8px; padding: 8px; min-height: 22px; }"
-        "QSpinBox { min-width: 108px; }"
+        "  background: #101520; color: #f8fafc; border: 1px solid #2c364b;"
+        "  border-radius: 8px; padding: 7px 10px; min-height: 22px; }"
+        "QLineEdit:focus, QSpinBox:focus { border-color: #3b82f6; background: #0e131d; }"
+        "QLineEdit:disabled { color: #64748b; background: #141923; border-color: #202838; }"
+        "QSpinBox { min-width: 100px; }"
         "QComboBox {"
-        "  background: #121722; color: #f4f7fb; border: 1px solid #3a4256;"
-        "  border-radius: 8px; padding: 6px 10px; min-width: 128px; }"
-        "QComboBox QAbstractItemView { background: #1b2130; color: #f4f7fb; selection-background-color: #2f6fed; }"
-        "QRadioButton, QCheckBox { background: transparent; spacing: 8px; }"
+        "  background: #1b2232; color: #f1f5f9; border: 1px solid #2e394f;"
+        "  border-radius: 8px; padding: 6px 10px; min-width: 136px; }"
+        "QComboBox:hover { border-color: #3b82f6; }"
+        "QComboBox QAbstractItemView { background: #181f2c; color: #f1f5f9; border: 1px solid #2e394f; selection-background-color: #2563eb; }"
+        "QCheckBox { background: transparent; spacing: 8px; color: #cbd5e1; }"
         "QPushButton {"
-        "  background: #2c3448; color: #f4f7fb; border: 1px solid #3d465c;"
-        "  border-radius: 8px; padding: 8px 14px; }"
-        "QPushButton:hover { background: #384258; }"
-        "QPushButton:checked { background: #2f6fed; border-color: #2f6fed; }"
-        "QPushButton#primaryButton { background: #2f6fed; border: none; font-weight: 600; padding: 10px 16px; }"
-        "QPushButton#primaryButton:hover { background: #4b86f6; }"
-        "QPushButton#dangerButton { background: #9a3442; border: none; }"
-        "QPushButton#dangerButton:hover { background: #b14352; }"
+        "  background: #222b3d; color: #f1f5f9; border: 1px solid #323e56;"
+        "  border-radius: 8px; padding: 6px 12px; font-weight: 500; }"
+        "QPushButton:hover { background: #2c374e; border-color: #445372; }"
+        "QPushButton:checked { background: #2563eb; border-color: #3b82f6; color: #ffffff; }"
+        "QPushButton#segmentBtn { background: transparent; border: none; border-radius: 7px; padding: 7px 12px; color: #94a3b8; font-weight: 600; }"
+        "QPushButton#segmentBtn:hover { color: #e2e8f0; background: rgba(255, 255, 255, 10); }"
+        "QPushButton#segmentBtn:checked { background: #2563eb; color: #ffffff; }"
+        "QPushButton#groupBtn { background: transparent; border: none; border-radius: 6px; padding: 5px 10px; color: #94a3b8; font-size: 12px; }"
+        "QPushButton#groupBtn:hover { color: #f8fafc; }"
+        "QPushButton#groupBtn:checked { background: #2563eb; color: #ffffff; }"
+        "QPushButton#ghostButton { background: #192030; border: 1px solid #2c364b; color: #cbd5e1; padding: 6px 10px; }"
+        "QPushButton#ghostButton:hover { background: #232d42; color: #ffffff; }"
+        "QPushButton#recentPickBtn { background: transparent; border: none; text-align: left; padding: 4px 6px; color: #e2e8f0; }"
+        "QPushButton#recentPickBtn:hover { color: #ffffff; }"
+        "QPushButton#recentRemoveBtn { background: transparent; border: none; color: #64748b; font-size: 15px; font-weight: 700; padding: 0px; border-radius: 6px; }"
+        "QPushButton#recentRemoveBtn:hover { background: rgba(239, 68, 68, 45); color: #fca5a5; }"
+        "QPushButton#primaryButton { background: #2563eb; border: none; border-radius: 10px; color: #ffffff; font-size: 14px; font-weight: 600; padding: 10px 16px; }"
+        "QPushButton#primaryButton:hover { background: #3b82f6; }"
+        "QPushButton#primaryButton:pressed { background: #1d4ed8; }"
+        "QPushButton#dangerButton { background: #991b1b; border: 1px solid #b91c1c; color: #fef2f2; }"
+        "QPushButton#dangerButton:hover { background: #b91c1c; }"
         "QScrollArea { background: #05070b; border: none; }");
 
     stack = new QStackedWidget(this);
@@ -137,18 +183,66 @@ QWidget *RemoteViewer::buildSessionPage()
     infoLabel = new QLabel(scroll->viewport());
     infoLabel->setObjectName("infoLabel");
     infoLabel->setAttribute(Qt::WA_TransparentForMouseEvents, true);
-    infoLabel->setMinimumWidth(220);
+    infoLabel->setMinimumWidth(230);
 
-    overlayLabel = new QLabel(scroll->viewport());
-    overlayLabel->setObjectName("sessionOverlay");
-    overlayLabel->setAlignment(Qt::AlignCenter);
-    overlayLabel->hide();
+    toastLabel = new QLabel(scroll->viewport());
+    toastLabel->setObjectName("toastLabel");
+    toastLabel->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+    toastLabel->hide();
+    toastTimer = new QTimer(this);
+    toastTimer->setSingleShot(true);
+    connect(toastTimer, &QTimer::timeout, toastLabel, &QLabel::hide);
+
+    overlayWidget = new QWidget(scroll->viewport());
+    overlayWidget->setObjectName("overlayBackdrop");
+    auto *overlayOuter = new QVBoxLayout(overlayWidget);
+    overlayOuter->addStretch(1);
+
+    auto *overlayRow = new QHBoxLayout;
+    overlayRow->addStretch(1);
+    overlayCard = new QFrame;
+    overlayCard->setObjectName("overlayCard");
+    overlayCard->setFixedWidth(380);
+    auto *cardLayout = new QVBoxLayout(overlayCard);
+    cardLayout->setContentsMargins(24, 22, 24, 22);
+    cardLayout->setSpacing(10);
+
+    overlayTitle = new QLabel;
+    overlayTitle->setObjectName("overlayTitle");
+    overlayTitle->setAlignment(Qt::AlignCenter);
+    overlayTitle->setWordWrap(true);
+
+    overlayDetail = new QLabel;
+    overlayDetail->setObjectName("overlayDetail");
+    overlayDetail->setAlignment(Qt::AlignCenter);
+    overlayDetail->setWordWrap(true);
+
+    overlayBackButton = new QPushButton("返回修改连接设置");
+    overlayBackButton->setObjectName("primaryButton");
+    overlayBackButton->setCursor(Qt::PointingHandCursor);
+    overlayBackButton->hide();
+    connect(overlayBackButton, &QPushButton::clicked, this, [this]() {
+        onDisconnectClicked();
+        connectPage->focusSecret();
+    });
+
+    cardLayout->addWidget(overlayTitle);
+    cardLayout->addWidget(overlayDetail);
+    cardLayout->addSpacing(4);
+    cardLayout->addWidget(overlayBackButton);
+
+    overlayRow->addWidget(overlayCard);
+    overlayRow->addStretch(1);
+    overlayOuter->addLayout(overlayRow);
+    overlayOuter->addStretch(1);
+    overlayWidget->hide();
 
     layout->addWidget(toolbar);
     layout->addWidget(scroll, 1);
 
     connect(toolbar, &SessionToolbar::fitRequested, this, &RemoteViewer::onFitClicked);
     connect(toolbar, &SessionToolbar::originalRequested, this, &RemoteViewer::onOriginalClicked);
+    connect(toolbar, &SessionToolbar::sendFileRequested, this, &RemoteViewer::onSendFileClicked);
     connect(toolbar, &SessionToolbar::statsToggled, this, &RemoteViewer::onStatsToggled);
     connect(toolbar, &SessionToolbar::fullscreenRequested, this, &RemoteViewer::onFullscreenToggled);
     connect(toolbar, &SessionToolbar::disconnectRequested, this, &RemoteViewer::onDisconnectClicked);
@@ -215,6 +309,10 @@ void RemoteViewer::onDisconnectClicked()
     controlReady.store(false);
     connectionStatus = "未连接";
     setOverlay(false, {});
+    if (toastLabel != nullptr)
+    {
+        toastLabel->hide();
+    }
     updateInfoLabel();
     setWindowTitle("RemoteControl");
     showConnectPage();
@@ -242,6 +340,84 @@ void RemoteViewer::onOriginalClicked()
     toolbar->setFitChecked(false);
     applyScaleMode();
     setFocus();
+}
+
+void RemoteViewer::onSendFileClicked()
+{
+    if (stack->currentWidget() != sessionPage || !controlReady.load())
+    {
+        return;
+    }
+    const QString path = QFileDialog::getOpenFileName(this, "选择要发送到被控端的文件");
+    if (!path.isEmpty())
+    {
+        uploadFile(path);
+    }
+}
+
+void RemoteViewer::onLocalClipboardChanged()
+{
+    if (!controlReady.load() || !running.load() || stack->currentWidget() != sessionPage)
+    {
+        return;
+    }
+    QClipboard *cb = QApplication::clipboard();
+    if (!cb)
+    {
+        return;
+    }
+    const QString text = cb->text();
+    if (text.isEmpty() || text == lastRemoteClipboard)
+    {
+        return;
+    }
+    const QByteArray utf8 = text.toUtf8();
+    if (static_cast<std::size_t>(utf8.size()) > Protocol::kMaxClipboardBytes)
+    {
+        return;
+    }
+    lastRemoteClipboard = text;
+    sendCommand(CMD_CLIPBOARD_TEXT, std::vector<char>(utf8.begin(), utf8.end()));
+}
+
+void RemoteViewer::applyRemoteClipboard(const QString &text)
+{
+    if (text.isEmpty() || text == lastRemoteClipboard)
+    {
+        return;
+    }
+    lastRemoteClipboard = text;
+    if (QClipboard *cb = QApplication::clipboard())
+    {
+        cb->setText(text);
+    }
+}
+
+void RemoteViewer::showToast(const QString &text, int durationMs)
+{
+    if (toastLabel == nullptr || scroll == nullptr || scroll->viewport() == nullptr)
+    {
+        return;
+    }
+    toastLabel->setText(text);
+    toastLabel->adjustSize();
+    const QSize view = scroll->viewport()->size();
+    const int x = std::max(12, (view.width() - toastLabel->width()) / 2);
+    const int y = std::max(12, view.height() - toastLabel->height() - 24);
+    toastLabel->move(x, y);
+    toastLabel->show();
+    toastLabel->raise();
+    if (toastTimer != nullptr)
+    {
+        if (durationMs > 0)
+        {
+            toastTimer->start(durationMs);
+        }
+        else
+        {
+            toastTimer->stop();
+        }
+    }
 }
 
 void RemoteViewer::onStatsToggled(bool checked)
@@ -319,29 +495,48 @@ void RemoteViewer::positionChrome()
     if (infoLabel != nullptr)
     {
         infoLabel->adjustSize();
-        infoLabel->move(std::max(8, view.width() - infoLabel->width() - 12), 12);
+        infoLabel->move(std::max(8, view.width() - infoLabel->width() - 14), 14);
         infoLabel->setVisible(statsVisible);
         infoLabel->raise();
     }
-    if (overlayLabel != nullptr)
+    if (toastLabel != nullptr && toastLabel->isVisible())
     {
-        overlayLabel->setGeometry(0, 0, view.width(), view.height());
-        overlayLabel->raise();
+        toastLabel->adjustSize();
+        toastLabel->move(
+            std::max(12, (view.width() - toastLabel->width()) / 2),
+            std::max(12, view.height() - toastLabel->height() - 24));
+        toastLabel->raise();
+    }
+    if (overlayWidget != nullptr)
+    {
+        overlayWidget->setGeometry(0, 0, view.width(), view.height());
+        if (overlayWidget->isVisible())
+        {
+            overlayWidget->raise();
+        }
     }
 }
 
-void RemoteViewer::setOverlay(bool visible, const QString &text)
+void RemoteViewer::setOverlay(bool visible, const QString &title, const QString &detail, bool showBackButton)
 {
-    if (overlayLabel == nullptr)
+    if (overlayWidget == nullptr)
     {
         return;
     }
-    overlayLabel->setText(text);
-    overlayLabel->setVisible(visible);
+    overlayTitle->setText(title);
+    overlayDetail->setText(detail);
+    overlayDetail->setVisible(!detail.isEmpty());
+    overlayBackButton->setVisible(showBackButton);
+    overlayWidget->setVisible(visible);
     if (visible)
     {
+        scroll->viewport()->setCursor(Qt::ArrowCursor);
         positionChrome();
-        overlayLabel->raise();
+        overlayWidget->raise();
+    }
+    else
+    {
+        scroll->viewport()->setCursor(Qt::BlankCursor);
     }
 }
 
@@ -376,6 +571,25 @@ void RemoteViewer::updateVideoFrame(QImage image, int compressedBytes)
     accountFrame(compressedBytes);
 }
 
+void RemoteViewer::drainPendingFrame()
+{
+    frameDrainScheduled.store(false);
+    QImage frame;
+    int bytes = 0;
+    {
+        std::lock_guard<std::mutex> lock(latestFrameMu);
+        if (!hasLatestPendingFrame)
+        {
+            return;
+        }
+        frame = std::move(latestPendingFrame);
+        bytes = latestPendingBytes;
+        latestPendingBytes = 0;
+        hasLatestPendingFrame = false;
+    }
+    updateVideoFrame(std::move(frame), bytes);
+}
+
 void RemoteViewer::present(const QImage &image)
 {
     if (image.isNull() || imageLabel == nullptr)
@@ -404,6 +618,7 @@ void RemoteViewer::present(const QImage &image)
 void RemoteViewer::accountFrame(int byteSize)
 {
     lastFrameSize = byteSize;
+    windowBytes += byteSize;
     totalFrameCount++;
     fpsFrameCount++;
 
@@ -411,7 +626,9 @@ void RemoteViewer::accountFrame(int byteSize)
     if (elapsed >= 1000)
     {
         currentFps = fpsFrameCount * 1000.0 / static_cast<double>(elapsed);
+        currentKbps = (windowBytes * 8.0) / static_cast<double>(elapsed);
         fpsFrameCount = 0;
+        windowBytes = 0;
         fpsTimer.restart();
     }
 
@@ -424,7 +641,7 @@ void RemoteViewer::setConnectionStatus(QString status)
     QString color = "#8b93a7";
     if (connectionStatus.startsWith("已连接"))
     {
-        color = "#3dd68c";
+        color = "#34d399";
         setOverlay(false, {});
         if (!notedRecent)
         {
@@ -434,18 +651,18 @@ void RemoteViewer::setConnectionStatus(QString status)
     }
     else if (connectionStatus.startsWith("认证失败"))
     {
-        color = "#ff6b6b";
-        setOverlay(true, connectionStatus);
+        color = "#f87171";
+        setOverlay(true, "共享密钥认证失败", "请确认密钥与被控端一致后重新连接。", true);
     }
     else if (connectionStatus.startsWith("连接失败") || connectionStatus.startsWith("已断开"))
     {
-        color = "#f0b429";
-        setOverlay(true, connectionStatus);
+        color = "#fbbf24";
+        setOverlay(true, connectionStatus, "正在自动尝试恢复连接，你也可以随时返回修改地址。", true);
     }
     else if (connectionStatus.startsWith("连接中"))
     {
-        color = "#f0b429";
-        setOverlay(true, connectionStatus);
+        color = "#60a5fa";
+        setOverlay(true, connectionStatus, "正在与被控端建立加密通道...", true);
     }
     if (toolbar != nullptr)
     {
@@ -460,18 +677,48 @@ void RemoteViewer::updateInfoLabel()
     {
         return;
     }
+    const QString rateText = currentKbps >= 1000.0
+                                 ? QString("%1 Mbps").arg(currentKbps / 1000.0, 0, 'f', 2)
+                                 : QString("%1 kbps").arg(currentKbps, 0, 'f', 0);
     const QString compressed = lastFrameSize >= 1024
                                    ? QString("%1 KB").arg(lastFrameSize / 1024.0, 0, 'f', 1)
                                    : QString("%1 B").arg(lastFrameSize);
-    const QString text = QString("状态: %1\n帧率: %2\n帧: %3\nH.264: %4\n分辨率: %5 x %6")
+    const QString text = QString("状态  %1\n帧率  %2 fps   码率  %3\n单帧  %4   累计  %5\n画面  %6 x %7 (%8)")
                              .arg(connectionStatus)
                              .arg(currentFps, 0, 'f', 1)
-                             .arg(totalFrameCount)
+                             .arg(rateText)
                              .arg(compressed)
+                             .arg(totalFrameCount)
                              .arg(imageWidth)
-                             .arg(imageHeight);
+                             .arg(imageHeight)
+                             .arg(fitToWindow ? "适应" : "1:1");
     infoLabel->setText(text);
     positionChrome();
+}
+
+void RemoteViewer::dragEnterEvent(QDragEnterEvent *event)
+{
+    if (stack->currentWidget() == sessionPage && controlReady.load() &&
+        event->mimeData() && event->mimeData()->hasUrls())
+    {
+        event->acceptProposedAction();
+    }
+}
+
+void RemoteViewer::dropEvent(QDropEvent *event)
+{
+    if (stack->currentWidget() != sessionPage || !controlReady.load() || !event->mimeData())
+    {
+        return;
+    }
+    for (const QUrl &url : event->mimeData()->urls())
+    {
+        if (url.isLocalFile())
+        {
+            uploadFile(url.toLocalFile());
+            break;
+        }
+    }
 }
 
 void RemoteViewer::resizeEvent(QResizeEvent *event)
@@ -483,4 +730,3 @@ void RemoteViewer::resizeEvent(QResizeEvent *event)
         present(lastFrame);
     }
 }
-

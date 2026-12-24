@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 
-project(RemoteControl VERSION 0.1.0 LANGUAGES CXX)
+project(RemoteControl VERSION 0.2.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -41,10 +41,12 @@ endif()
 if (WIN32)
     set(REMOTE_SOCKET_LIBS ws2_32)
     set(REMOTE_CAPTURE_LIBS d3d11 dxgi)
+    set(REMOTE_SERVER_PLATFORM_LIBS shell32 user32 advapi32)
 else()
     find_package(X11 REQUIRED COMPONENTS Xext Xrandr Xfixes Xtst)
     set(REMOTE_SOCKET_LIBS)
     set(REMOTE_CAPTURE_LIBS X11::X11 X11::Xext X11::Xrandr X11::Xfixes X11::Xtst)
+    set(REMOTE_SERVER_PLATFORM_LIBS)
 endif()
 
 find_package(Qt6 REQUIRED COMPONENTS Widgets)
@@ -114,6 +116,7 @@ target_link_libraries(RemoteServer
     Threads::Threads
     ${REMOTE_SOCKET_LIBS}
     ${REMOTE_CAPTURE_LIBS}
+    ${REMOTE_SERVER_PLATFORM_LIBS}
 )
 
 remote_link_ffmpeg(RemoteServer)

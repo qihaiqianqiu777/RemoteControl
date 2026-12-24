@@ -8,7 +8,7 @@
 class QCheckBox;
 class QLabel;
 class QLineEdit;
-class QRadioButton;
+class QPushButton;
 class QSpinBox;
 class QVBoxLayout;
 
@@ -37,6 +37,7 @@ public:
 
     ConnectRequest readForm() const;
     void setError(const QString &text);
+    void focusSecret();
     // 成功连上之后调用。写入的结构里没有密钥。
     void rememberSuccessful(const ConnectRequest &used);
 
@@ -48,19 +49,22 @@ private:
     void reloadRecent();
     void applyRecent(const RecentTarget &item);
 
-    QRadioButton *directRadio = nullptr;
-    QRadioButton *relayRadio = nullptr;
+    bool directMode = true;
+    QPushButton *directTab = nullptr;
+    QPushButton *relayTab = nullptr;
     QWidget *directFields = nullptr;
     QWidget *relayFields = nullptr;
     QWidget *tlsFields = nullptr;
     QLineEdit *hostEdit = nullptr;
     QSpinBox *portSpin = nullptr;
     QLineEdit *secretEdit = nullptr;
+    QPushButton *toggleSecretBtn = nullptr;
     QLineEdit *relayHostEdit = nullptr;
     QSpinBox *relayPortSpin = nullptr;
     QLineEdit *roomEdit = nullptr;
     QCheckBox *tlsCheck = nullptr;
     QLineEdit *caEdit = nullptr;
+    QPushButton *browseCaBtn = nullptr;
     QLabel *formError = nullptr;
     QWidget *recentBox = nullptr;
     QVBoxLayout *recentLayout = nullptr;

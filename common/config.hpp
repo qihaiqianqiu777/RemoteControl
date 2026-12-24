@@ -20,6 +20,9 @@ struct AppConfig
     int bitrate = 3000000;
     int recvTimeoutMs = 5000;
     int maxWidth = 0;
+    bool hwEncode = true;
+    bool enableTray = true;
+    std::string receiveDir = "RemoteControl_Received";
     std::string relayHost;
     unsigned short relayPort = 0;
     std::string room;
@@ -48,6 +51,7 @@ struct AppConfig
             "用法:\n"
             "  RemoteServer.exe    [--config 文件] [--port N] [--secret 密钥]\n"
             "                      [--fps N] [--bitrate N] [--max-width N] [--timeout 毫秒]\n"
+            "                      [--no-hw-encode] [--no-tray] [--receive-dir 目录]\n"
             "                      [--relay 主机:端口 --room 房间] [--no-advertise]\n"
             "                      [--tls --tls-cert 证书 --tls-key 私钥]\n"
             "                      [--stun 主机:端口]\n"
@@ -59,15 +63,9 @@ struct AppConfig
             "  RemoteRelay.exe     [--port N]\n"
             "\n"
             "默认 host=127.0.0.1 port=9999 fps=10 bitrate=3000000 timeout=5000。\n"
-            "max-width 0 表示按采集分辨率编码。默认会话是共享密钥加 ChaCha20，不是 TLS。\n"
-            "--tls 只用于直连，不能和 --relay 一起用。没写 --tls 时行为与以前相同。\n"
-            "中继默认会带上本机监听地址。观看端连得上就直连，连不上再走转发。\n"
-            "--no-advertise 强制走转发，方便在本机验证一对多。\n"
-            "recv_timeout_ms 允许 3000 到 120000，要比 DXGI 等一帧的 1 秒更长。\n"
-            "也可以把同样的键写进 config.ini（由 config.example.ini 复制）。\n"
-            "命令行会覆盖文件。secret 至少 8 个字符，启动握手用它，不要提交到 git。\n"
-            "跨网时双方都加 --relay 和同一个 --room，中继要放在两边都连得上的机器上。\n"
-            "STUN 和 UPnP 只尝试发现映射，视频仍然走 TCP。";
+            "服务端默认自动探测硬件编码器（NVENC/QSV/AMF/VAAPI）并在不可用时回退 libx264，可用 --no-hw-encode 强制软编。\n"
+            "Windows 服务端默认启用系统托盘（支持开机自启与隐藏控制台），可用 --no-tray 关闭。\n"
+            "接收文件默认保存在 RemoteControl_Received/ 目录，可用 --receive-dir 自定义。";
     }
 
     static std::string missingSecretText()
@@ -228,7 +226,8 @@ private:
         }
 
         key = token.substr(2);
-        if (key == "help" || key == "h" || key == "no-advertise" || key == "tls")
+        if (key == "help" || key == "h" || key == "no-advertise" || key == "tls" ||
+            key == "no-hw-encode" || key == "no-tray")
         {
             value.clear();
             return true;
@@ -327,6 +326,34 @@ private:
                 return true;
             }
             cfg.maxWidth = parsed;
+            return true;
+        }
+        if (key == "no-hw-encode")
+        {
+            cfg.hwEncode = false;
+            return true;
+        }
+        if (key == "hw_encode" || key == "hw-encode")
+        {
+            cfg.hwEncode = value != "0" && value != "false" && value != "off";
+            return true;
+        }
+        if (key == "no-tray")
+        {
+            cfg.enableTray = false;
+            return true;
+        }
+        if (key == "tray" || key == "enable_tray")
+        {
+            cfg.enableTray = value != "0" && value != "false" && value != "off";
+            return true;
+        }
+        if (key == "receive_dir" || key == "receive-dir")
+        {
+            if (!value.empty())
+            {
+                cfg.receiveDir = value;
+            }
             return true;
         }
         if (key == "room")

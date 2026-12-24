@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+#include <cstdlib>
 #include <vector>
 #include <memory>
 #include <iostream>
@@ -16,19 +18,12 @@ extern "C"
 #include <libswscale/swscale.h>
 }
 
-// ==============================
-// FFmpeg 错误码转字符串
-// ==============================
 inline std::string ffmpegErrorToString(int err)
 {
     char buffer[AV_ERROR_MAX_STRING_SIZE]{};
     av_strerror(err, buffer, sizeof(buffer));
     return std::string(buffer);
 }
-
-// ==============================
-// 自定义释放器
-// ==============================
 
 struct AVCodecContextDeleter
 {
@@ -83,8 +78,11 @@ struct EncodedPacket
     bool keyframe = false;
 };
 
-// 低延迟编码：ultrafast、zerolatency、baseline、不用 B 帧。
-// 不把 SPS/PPS 放到 extradata，每个关键帧自己带，新观看端才能中途加入。
+// 低延迟 H.264 编码器：
+// - 优先探测硬件编码（NVENC / QSV / AMF），打开失败自动无缝回退到 libx264。
+// - 支持源分辨率 -> 目标编码分辨率一步 sws_scale（合并缩放与色彩转换）。
+// - 开启 VBV-ABR，支持运行期热更新码率而不重建编码器、不强插 IDR。
+// - 输出 Annex B，每个 IDR 自带 SPS/PPS，新观看端随时可接入。
 class H264Encoder
 {
 public:
@@ -98,13 +96,7 @@ public:
     H264Encoder(const H264Encoder &) = delete;
     H264Encoder &operator=(const H264Encoder &) = delete;
 
-    // 初始化 H.264 编码器
-    //
-    // width   : 宽度，例如 960
-    // height  : 高度，例如 540
-    // fps     : 帧率，例如 10
-    // bitrate : 码率，例如 1500 * 1000
-    bool init(int width, int height, int fps, int bitrate)
+    bool init(int width, int height, int fps, int bitrate, bool preferHardware = true, int inputWidth = 0, int inputHeight = 0)
     {
         cleanup();
 
@@ -116,102 +108,51 @@ public:
 
         this->width = width;
         this->height = height;
+        this->srcWidth = inputWidth > 0 ? inputWidth : width;
+        this->srcHeight = inputHeight > 0 ? inputHeight : height;
         this->fps = fps;
         this->pts = 0;
+        this->preferHardware = preferHardware;
 
-        // 1. 查找 H.264 编码器，优先使用 libx264
-        const AVCodec *codec = avcodec_find_encoder_by_name("libx264");
-
-        if (!codec)
+        std::vector<std::string> candidates;
+        if (preferHardware)
         {
-            codec = avcodec_find_encoder(AV_CODEC_ID_H264);
+            candidates.push_back("h264_nvenc");
+            candidates.push_back("h264_qsv");
+#ifdef _WIN32
+            candidates.push_back("h264_amf");
+#endif
         }
+        candidates.push_back("libx264");
 
-        if (!codec)
+        bool opened = false;
+        for (const std::string &name : candidates)
         {
-            LogLine(LogLevel::Error) << "H264 encoder not found" << std::endl;
-            return false;
-        }
-
-        LogLine(LogLevel::Info) << "use encoder name: " << codec->name << std::endl;
-
-        // 2. 创建编码器上下文
-        codecCtx.reset(avcodec_alloc_context3(codec));
-
-        if (!codecCtx)
-        {
-            LogLine(LogLevel::Error) << "avcodec_alloc_context3 failed" << std::endl;
-            return false;
-        }
-
-        // 3. 设置编码参数
-        codecCtx->width = width;
-        codecCtx->height = height;
-
-        // H.264 常用输入格式是 YUV420P
-        codecCtx->pix_fmt = AV_PIX_FMT_YUV420P;
-
-        // 时间基：每一帧的时间单位
-        codecCtx->time_base = AVRational{1, fps};
-
-        // 帧率
-        codecCtx->framerate = AVRational{fps, 1};
-
-        // 码率，单位 bit/s
-        codecCtx->bit_rate = bitrate;
-
-        // GOP 大小，这里设置成 fps，表示大约 1 秒一个关键帧
-        codecCtx->gop_size = fps;
-
-        // 不使用 B 帧，降低延迟
-        codecCtx->max_b_frames = 0;
-
-        // 不设 AV_CODEC_FLAG_GLOBAL_HEADER。
-        // 远程桌面要的是 Annex B：SPS/PPS 跟在关键帧里，新客户端不用另要一份 extradata。
-        codecCtx->flags &= ~AV_CODEC_FLAG_GLOBAL_HEADER;
-
-        // libx264 低延迟参数
-        if (std::string(codec->name) == "libx264")
-        {
-            const auto setOpt = [&](const char *name, const char *value)
+            const AVCodec *codec = avcodec_find_encoder_by_name(name.c_str());
+            if (!codec)
             {
-                // 有的发行版 libx264 去掉了 annexb 开关，默认就是 Annex B。
-                // 找不到这个选项不算失败，只要没打开 GLOBAL_HEADER。
-                if (av_opt_find(codecCtx->priv_data, name, nullptr, 0, AV_OPT_SEARCH_CHILDREN) == nullptr)
-                {
-                    Log::info(std::string("encoder option not present: ") + name);
-                    return;
-                }
-                if (av_opt_set(codecCtx->priv_data, name, value, 0) < 0)
-                {
-                    Log::warn(std::string("encoder option failed: ") + name);
-                }
-            };
-            setOpt("preset", "ultrafast");
-            setOpt("tune", "zerolatency");
-            setOpt("profile", "baseline");
-            // 默认已经是 1，写出来避免以后被全局头模式改成 AVCC。
-            setOpt("annexb", "1");
-            // 请求关键帧时打成 IDR，而不是普通 I 帧。
-            setOpt("forced-idr", "1");
-            // 每个 IDR 都带 SPS/PPS，客户端从关键帧重新接入也能解。
-            setOpt("x264-params", "repeat-headers=1");
+                continue;
+            }
+            if (tryOpenCodec(codec, width, height, fps, bitrate))
+            {
+                opened = true;
+                break;
+            }
+            LogLine(LogLevel::Info) << "encoder unavailable, falling back: " << name << std::endl;
         }
 
-        // 4. 打开编码器
-        int ret = avcodec_open2(codecCtx.get(), codec, nullptr);
-
-        if (ret < 0)
+        if (!opened)
         {
-            LogLine(LogLevel::Error) << "avcodec_open2 failed: "
-                      << ffmpegErrorToString(ret) << std::endl;
-            cleanup();
-            return false;
+            const AVCodec *fallback = avcodec_find_encoder(AV_CODEC_ID_H264);
+            if (!fallback || !tryOpenCodec(fallback, width, height, fps, bitrate))
+            {
+                LogLine(LogLevel::Error) << "no usable H.264 encoder found" << std::endl;
+                cleanup();
+                return false;
+            }
         }
 
-        // 5. 创建 AVFrame
         frame.reset(av_frame_alloc());
-
         if (!frame)
         {
             LogLine(LogLevel::Error) << "av_frame_alloc failed" << std::endl;
@@ -223,19 +164,16 @@ public:
         frame->width = width;
         frame->height = height;
 
-        ret = av_frame_get_buffer(frame.get(), 32);
-
+        int ret = av_frame_get_buffer(frame.get(), 32);
         if (ret < 0)
         {
             LogLine(LogLevel::Error) << "av_frame_get_buffer failed: "
-                      << ffmpegErrorToString(ret) << std::endl;
+                                     << ffmpegErrorToString(ret) << std::endl;
             cleanup();
             return false;
         }
 
-        // 6. 创建 AVPacket
         packet.reset(av_packet_alloc());
-
         if (!packet)
         {
             LogLine(LogLevel::Error) << "av_packet_alloc failed" << std::endl;
@@ -243,17 +181,15 @@ public:
             return false;
         }
 
-        // 7. 创建像素格式转换器：BGRA -> YUV420P
+        // 一步完成 BGRA 缩放 + 色彩空间转换（NV12 / YUV420P）
         swsCtx.reset(
             sws_getContext(
-                width,
-                height,
+                srcWidth,
+                srcHeight,
                 AV_PIX_FMT_BGRA,
-
                 width,
                 height,
-                AV_PIX_FMT_YUV420P,
-
+                codecCtx->pix_fmt,
                 SWS_FAST_BILINEAR,
                 nullptr,
                 nullptr,
@@ -268,22 +204,63 @@ public:
 
         initialized = true;
 
-        LogLine(LogLevel::Info) << "H264Encoder init success: "
-                  << width << "x" << height
-                  << ", fps=" << fps
-                  << ", bitrate=" << bitrate
-                  << std::endl;
+        LogLine(LogLevel::Info) << "H264Encoder init success [" << activeCodecName << "]: "
+                                << srcWidth << "x" << srcHeight << " -> "
+                                << width << "x" << height
+                                << ", fps=" << fps
+                                << ", bitrate=" << currentBitrate
+                                << std::endl;
 
         return true;
     }
 
-    // 编码一帧 BGRA 图像
-    //
-    // bgraPixels:
-    //   输入图像，格式 BGRA，每个像素 4 字节
-    //
-    // outPackets:
-    //   输出编码后的 H.264 数据包
+    bool setBitrate(int newBitrate)
+    {
+        if (!initialized || !codecCtx)
+        {
+            return false;
+        }
+
+        newBitrate = std::max(100000, std::min(50000000, newBitrate));
+        if (newBitrate == currentBitrate)
+        {
+            return true;
+        }
+
+        const int diff = std::abs(newBitrate - currentBitrate);
+        if (diff < 50000 && diff * 20 < currentBitrate)
+        {
+            return true;
+        }
+
+        if (supportsHotBitrate)
+        {
+            applyBitrateParams(newBitrate);
+            LogLine(LogLevel::Info) << "H264Encoder dynamic bitrate updated (hot, "
+                                    << activeCodecName << "): " << currentBitrate << std::endl;
+            return true;
+        }
+
+        if (diff * 100 < currentBitrate * 15)
+        {
+            return true;
+        }
+
+        LogLine(LogLevel::Info) << "H264Encoder fallback reinit for bitrate: "
+                                << newBitrate << std::endl;
+        return init(width, height, fps, newBitrate, preferHardware, srcWidth, srcHeight);
+    }
+
+    int getBitrate() const
+    {
+        return currentBitrate;
+    }
+
+    const std::string &encoderName() const
+    {
+        return activeCodecName;
+    }
+
     void requestKeyframe()
     {
         forceIdr = true;
@@ -302,45 +279,35 @@ public:
         }
 
         const int bytesPerPixel = 4;
-        const int srcStride = width * bytesPerPixel;
-        const int srcSize = srcStride * height;
+        const int srcStride = srcWidth * bytesPerPixel;
+        const std::size_t srcSize = static_cast<std::size_t>(srcStride) * static_cast<std::size_t>(srcHeight);
 
-        if (bgraPixels.size() < static_cast<size_t>(srcSize))
+        if (bgraPixels.size() < srcSize)
         {
             LogLine(LogLevel::Error) << "bgraPixels size invalid" << std::endl;
             return false;
         }
 
-        // 1. 确保 frame 可写
         int ret = av_frame_make_writable(frame.get());
-
         if (ret < 0)
         {
             LogLine(LogLevel::Error) << "av_frame_make_writable failed: "
-                      << ffmpegErrorToString(ret) << std::endl;
+                                     << ffmpegErrorToString(ret) << std::endl;
             return false;
         }
 
-        // 2. 准备 BGRA 输入数据
-        const uint8_t *srcData[1] =
-            {
-                reinterpret_cast<const uint8_t *>(bgraPixels.data())};
+        const uint8_t *srcData[1] = {reinterpret_cast<const uint8_t *>(bgraPixels.data())};
+        int srcLinesize[1] = {srcStride};
 
-        int srcLinesize[1] =
-            {
-                srcStride};
-
-        // 3. BGRA -> YUV420P
         sws_scale(
             swsCtx.get(),
             srcData,
             srcLinesize,
             0,
-            height,
+            srcHeight,
             frame->data,
             frame->linesize);
 
-        // 4. 设置帧序号。新会话的第一帧强制 IDR，让客户端拿到 SPS/PPS。
         frame->pts = pts++;
         frame->pict_type = AV_PICTURE_TYPE_NONE;
 #if defined(AV_FRAME_FLAG_KEY)
@@ -359,30 +326,25 @@ public:
 #endif
         }
 
-        // 5. 把原始帧送进编码器
         ret = avcodec_send_frame(codecCtx.get(), frame.get());
-
         if (ret < 0)
         {
             LogLine(LogLevel::Error) << "avcodec_send_frame failed: "
-                      << ffmpegErrorToString(ret) << std::endl;
+                                     << ffmpegErrorToString(ret) << std::endl;
             return false;
         }
 
-        // 6. 从编码器取出 H.264 packet
         while (true)
         {
             ret = avcodec_receive_packet(codecCtx.get(), packet.get());
-
             if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF)
             {
                 break;
             }
-
             if (ret < 0)
             {
                 LogLine(LogLevel::Error) << "avcodec_receive_packet failed: "
-                          << ffmpegErrorToString(ret) << std::endl;
+                                         << ffmpegErrorToString(ret) << std::endl;
                 return false;
             }
 
@@ -409,7 +371,6 @@ public:
 
     void cleanup()
     {
-        // unique_ptr.reset() 会自动调用对应删除器
         swsCtx.reset();
         packet.reset();
         frame.reset();
@@ -417,7 +378,12 @@ public:
 
         width = 0;
         height = 0;
+        srcWidth = 0;
+        srcHeight = 0;
         fps = 0;
+        currentBitrate = 0;
+        supportsHotBitrate = false;
+        activeCodecName.clear();
         pts = 0;
         forceIdr = true;
         initialized = false;
@@ -429,6 +395,99 @@ public:
     }
 
 private:
+    bool tryOpenCodec(const AVCodec *codec, int w, int h, int targetFps, int bitrate)
+    {
+        std::unique_ptr<AVCodecContext, AVCodecContextDeleter> ctx(avcodec_alloc_context3(codec));
+        if (!ctx)
+        {
+            return false;
+        }
+
+        const std::string name = codec->name ? codec->name : "";
+        const bool isNvenc = (name == "h264_nvenc");
+        const bool isQsv = (name == "h264_qsv");
+        const bool isAmf = (name == "h264_amf");
+        const bool isX264 = (name == "libx264");
+
+        ctx->width = w;
+        ctx->height = h;
+        ctx->pix_fmt = (isNvenc || isQsv || isAmf) ? AV_PIX_FMT_NV12 : AV_PIX_FMT_YUV420P;
+        ctx->time_base = AVRational{1, targetFps};
+        ctx->framerate = AVRational{targetFps, 1};
+        ctx->gop_size = std::max(targetFps * 5, 30);
+        ctx->max_b_frames = 0;
+        ctx->flags &= ~AV_CODEC_FLAG_GLOBAL_HEADER;
+
+        ctx->bit_rate = bitrate;
+        ctx->rc_max_rate = static_cast<int64_t>(bitrate) * 6 / 5;
+        ctx->rc_buffer_size = std::max(bitrate / 2, 100000);
+
+        const auto setOpt = [&](const char *optName, const char *optVal)
+        {
+            if (av_opt_find(ctx->priv_data, optName, nullptr, 0, AV_OPT_SEARCH_CHILDREN) == nullptr)
+            {
+                return;
+            }
+            av_opt_set(ctx->priv_data, optName, optVal, 0);
+        };
+
+        if (isNvenc)
+        {
+            setOpt("preset", "p1");
+            setOpt("tune", "ull");
+            setOpt("rc", "cbr");
+            setOpt("zerolatency", "1");
+            setOpt("delay", "0");
+            setOpt("forced-idr", "1");
+            setOpt("repeat-headers", "1");
+        }
+        else if (isQsv)
+        {
+            setOpt("preset", "veryfast");
+            setOpt("async_depth", "1");
+            setOpt("forced_idr", "1");
+            setOpt("repeat_pps", "1");
+        }
+        else if (isAmf)
+        {
+            setOpt("usage", "ultralowlatency");
+            setOpt("quality", "speed");
+            setOpt("rc", "cbr");
+            setOpt("header_insertion_mode", "idr");
+        }
+        else if (isX264)
+        {
+            setOpt("preset", "ultrafast");
+            setOpt("tune", "zerolatency");
+            setOpt("profile", "baseline");
+            setOpt("annexb", "1");
+            setOpt("forced-idr", "1");
+            setOpt("x264-params", "repeat-headers=1");
+        }
+
+        const int ret = avcodec_open2(ctx.get(), codec, nullptr);
+        if (ret < 0)
+        {
+            LogLine(LogLevel::Debug) << "avcodec_open2 failed for " << name << ": "
+                                     << ffmpegErrorToString(ret) << std::endl;
+            return false;
+        }
+
+        codecCtx = std::move(ctx);
+        activeCodecName = name;
+        currentBitrate = bitrate;
+        supportsHotBitrate = (isX264 || isNvenc || isAmf);
+        return true;
+    }
+
+    void applyBitrateParams(int bitrate)
+    {
+        currentBitrate = bitrate;
+        codecCtx->bit_rate = bitrate;
+        codecCtx->rc_max_rate = static_cast<int64_t>(bitrate) * 6 / 5;
+        codecCtx->rc_buffer_size = std::max(bitrate / 2, 100000);
+    }
+
     std::unique_ptr<AVCodecContext, AVCodecContextDeleter> codecCtx;
     std::unique_ptr<AVFrame, AVFrameDeleter> frame;
     std::unique_ptr<AVPacket, AVPacketDeleter> packet;
@@ -436,7 +495,13 @@ private:
 
     int width = 0;
     int height = 0;
+    int srcWidth = 0;
+    int srcHeight = 0;
     int fps = 0;
+    int currentBitrate = 0;
+    bool preferHardware = true;
+    bool supportsHotBitrate = false;
+    std::string activeCodecName;
 
     int64_t pts = 0;
     bool forceIdr = true;
