@@ -40,9 +40,11 @@ public:
     void focusSecret();
     // 成功连上之后调用。写入的结构里没有密钥。
     void rememberSuccessful(const ConnectRequest &used);
+    void applyRecentTarget(const RecentTarget &item);
 
 signals:
     void submitRequested();
+    void backRequested();
 
 private:
     void setMode(bool direct);

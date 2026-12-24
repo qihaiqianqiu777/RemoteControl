@@ -95,10 +95,41 @@ jobs:
           name: RemoteControl-linux-x64
           path: dist/RemoteControl-linux-x64.tar.gz
 
+  build-android:
+    name: Android APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Build Android APK
+        working-directory: android_client
+        run: |
+          gradle assembleDebug --no-daemon
+          mkdir -p ../dist
+          cp app/build/outputs/apk/debug/app-debug.apk ../dist/RemoteControl-android.apk
+
+      - name: Upload Android Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: RemoteControl-android
+          path: dist/RemoteControl-android.apk
+
   publish-release:
     name: Publish GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build-windows, build-linux]
+    needs: [build-windows, build-linux, build-android]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -111,3 +142,4 @@ jobs:
           files: |
             artifacts/RemoteControl-windows-x64/RemoteControl-windows-x64.zip
             artifacts/RemoteControl-linux-x64/RemoteControl-linux-x64.tar.gz
+            artifacts/RemoteControl-android/RemoteControl-android.apk

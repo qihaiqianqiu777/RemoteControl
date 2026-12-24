@@ -152,6 +152,14 @@ qt_add_executable(RemoteQtClient
     qt_client/remote_viewer.cpp
     qt_client/remote_viewer_session.cpp
     qt_client/remote_viewer_input.cpp
+    qt_client/home_page.hpp
+    qt_client/home_page.cpp
+    qt_client/mobile_drop_dialog.hpp
+    qt_client/mobile_drop_dialog.cpp
+    qt_client/share_host_dialog.hpp
+    qt_client/share_host_dialog.cpp
+    qt_client/settings_dialog.hpp
+    qt_client/settings_dialog.cpp
     qt_client/connect_page.hpp
     qt_client/connect_page.cpp
     qt_client/session_toolbar.hpp

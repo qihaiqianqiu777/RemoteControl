@@ -47,7 +47,9 @@ class QScrollArea;
 class QShortcut;
 class QStackedWidget;
 class QTimer;
+class HomePage;
 class SessionToolbar;
+class ShareHostDialog;
 
 class RemoteViewer : public QWidget
 {
@@ -91,8 +93,13 @@ private:
 
     void buildUi();
     QWidget *buildSessionPage();
+    void showHomePage();
     void showConnectPage();
     void showSessionPage();
+    void onOpenShareHost();
+    void onOpenMobileDrop();
+    void onOpenReceiveDir();
+    void onOpenSettings();
     void rememberRequestFromConfig();
     void applyScaleMode();
     void positionChrome();
@@ -173,7 +180,9 @@ private:
     bool statsVisible = true;
 
     QStackedWidget *stack = nullptr;
+    HomePage *homePage = nullptr;
     ConnectPage *connectPage = nullptr;
+    ShareHostDialog *shareHostDialog = nullptr;
     QWidget *sessionPage = nullptr;
     SessionToolbar *toolbar = nullptr;
     QScrollArea *scroll = nullptr;

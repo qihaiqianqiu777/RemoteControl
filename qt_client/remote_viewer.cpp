@@ -4,7 +4,13 @@
 
 #include "auth_session.hpp"
 #include "log.hpp"
+#include "home_page.hpp"
+#include "mobile_drop_dialog.hpp"
 #include "session_toolbar.hpp"
+#include "settings_dialog.hpp"
+#include "share_host_dialog.hpp"
+#include <QDesktopServices>
+#include <QDir>
 
 #ifdef REMOTE_HAS_OPENSSL
 #include "tls_io.hpp"
@@ -145,9 +151,24 @@ void RemoteViewer::buildUi()
         "QScrollArea { background: #05070b; border: none; }");
 
     stack = new QStackedWidget(this);
+    homePage = new HomePage(config, stack);
+    connect(homePage, &HomePage::openRemoteControlRequested, this, &RemoteViewer::showConnectPage);
+    connect(homePage, &HomePage::openShareHostRequested, this, &RemoteViewer::onOpenShareHost);
+    connect(homePage, &HomePage::openMobileDropRequested, this, &RemoteViewer::onOpenMobileDrop);
+    connect(homePage, &HomePage::openReceiveDirRequested, this, &RemoteViewer::onOpenReceiveDir);
+    connect(homePage, &HomePage::openSettingsRequested, this, &RemoteViewer::onOpenSettings);
+    connect(homePage, &HomePage::quickConnectRecentRequested, this, [this](const RecentTarget &item) {
+        connectPage->applyRecentTarget(item);
+        showConnectPage();
+        connectPage->focusSecret();
+    });
+
     connectPage = new ConnectPage(config, stack);
     connect(connectPage, &ConnectPage::submitRequested, this, &RemoteViewer::onConnectClicked);
+    connect(connectPage, &ConnectPage::backRequested, this, &RemoteViewer::showHomePage);
+
     sessionPage = buildSessionPage();
+    stack->addWidget(homePage);
     stack->addWidget(connectPage);
     stack->addWidget(sessionPage);
 
@@ -155,7 +176,7 @@ void RemoteViewer::buildUi()
     root->setContentsMargins(0, 0, 0, 0);
     root->setSpacing(0);
     root->addWidget(stack);
-    showConnectPage();
+    showHomePage();
 }
 
 QWidget *RemoteViewer::buildSessionPage()
@@ -264,6 +285,74 @@ QWidget *RemoteViewer::buildSessionPage()
 
     applyScaleMode();
     return page;
+}
+
+void RemoteViewer::showHomePage()
+{
+    if (homePage != nullptr)
+    {
+        homePage->reloadRecent();
+        stack->setCurrentWidget(homePage);
+    }
+    const auto shortcuts = findChildren<QShortcut *>();
+    for (QShortcut *shortcut : shortcuts)
+    {
+        shortcut->setEnabled(false);
+    }
+    if (isFullScreen())
+    {
+        showNormal();
+        toolbar->setFullscreenText("全屏");
+    }
+}
+
+void RemoteViewer::onOpenShareHost()
+{
+    if (shareHostDialog == nullptr)
+    {
+        shareHostDialog = new ShareHostDialog(config, this);
+        connect(shareHostDialog, &ShareHostDialog::serverStateChanged, this,
+                [this](bool running, const QString &summary) {
+                    if (homePage != nullptr)
+                    {
+                        homePage->setHostSummary(running, summary);
+                    }
+                });
+    }
+    shareHostDialog->show();
+    shareHostDialog->raise();
+    shareHostDialog->activateWindow();
+}
+
+void RemoteViewer::onOpenMobileDrop()
+{
+    const QString dir = QString::fromStdString(config.receiveDir.empty() ? "RemoteControl_Received" : config.receiveDir);
+    MobileDropDialog dlg(dir, this);
+    dlg.exec();
+}
+
+void RemoteViewer::onOpenReceiveDir()
+{
+    const QString dirPath = QString::fromStdString(config.receiveDir.empty() ? "RemoteControl_Received" : config.receiveDir);
+    QDir dir(dirPath);
+    if (!dir.exists())
+    {
+        dir.mkpath(".");
+    }
+    QDesktopServices::openUrl(QUrl::fromLocalFile(dir.absolutePath()));
+}
+
+void RemoteViewer::onOpenSettings()
+{
+    SettingsDialog dlg(config, this);
+    if (dlg.exec() == QDialog::Accepted)
+    {
+        config = dlg.updatedConfig();
+        if (homePage != nullptr)
+        {
+            homePage->updateReceiveDir(QString::fromStdString(config.receiveDir));
+        }
+    }
 }
 
 void RemoteViewer::showConnectPage()

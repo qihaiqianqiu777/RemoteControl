@@ -77,8 +77,14 @@ ConnectPage::ConnectPage(const AppConfig &seed, QWidget *parent)
     titleCol->addWidget(title);
     titleCol->addWidget(subtitle);
 
+    auto *backBtn = new QPushButton("← 返回主页");
+    backBtn->setObjectName("ghostButton");
+    backBtn->setCursor(Qt::PointingHandCursor);
+    connect(backBtn, &QPushButton::clicked, this, &ConnectPage::backRequested);
+
     headerRow->addWidget(logoBadge, 0, Qt::AlignTop);
     headerRow->addLayout(titleCol, 1);
+    headerRow->addWidget(backBtn, 0, Qt::AlignTop);
 
     // 分段式模式切换（直连 / 经中继）
     auto *modeSwitch = new QFrame;
@@ -412,4 +418,9 @@ void ConnectPage::reloadRecent()
             reloadRecent();
         });
     }
+}
+
+void ConnectPage::applyRecentTarget(const RecentTarget &item)
+{
+    applyRecent(item);
 }
