@@ -310,7 +310,7 @@ private:
         nid.uID = 1;
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         nid.uCallbackMessage = kTrayCallbackMsg;
-        nid.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+        nid.hIcon = LoadIconW(nullptr, MAKEINTRESOURCEW(32512));
         wcsncpy_s(nid.szTip, L"RemoteControl Server (右键管理)", _TRUNCATE);
         Shell_NotifyIconW(NIM_ADD, &nid);
 
