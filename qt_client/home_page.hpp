@@ -1,6 +1,7 @@
 #pragma once
 
 #include "config.hpp"
+#include "device_book.hpp"
 #include "recent_store.hpp"
 
 #include <QWidget>
@@ -10,7 +11,7 @@ class QLabel;
 class QTimer;
 class QVBoxLayout;
 
-// 腾讯会议风格主界面：左侧 2x2 彩色圆角大功能入口，右侧实时时间/本机信息与最近连接列表。
+// 腾讯会议风格主界面：左侧 2x2 彩色圆角大功能入口，右侧实时时间/本机信息与「我的设备（无人值守一键直连）」。
 class HomePage : public QWidget
 {
     Q_OBJECT
@@ -29,6 +30,7 @@ signals:
     void openReceiveDirRequested();
     void openSettingsRequested();
     void quickConnectRecentRequested(const RecentTarget &item);
+    void directConnectDeviceRequested(const SavedDevice &device);
 
 private:
     void buildUi();

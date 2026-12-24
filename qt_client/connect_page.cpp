@@ -1,6 +1,11 @@
 #include "connect_page.hpp"
+#include "device_book.hpp"
 
+#include <QApplication>
 #include <QCheckBox>
+#include <QClipboard>
+#include <QUrl>
+#include <QUrlQuery>
 #include <QFileDialog>
 #include <QFrame>
 #include <QHBoxLayout>
@@ -82,8 +87,23 @@ ConnectPage::ConnectPage(const AppConfig &seed, QWidget *parent)
     backBtn->setCursor(Qt::PointingHandCursor);
     connect(backBtn, &QPushButton::clicked, this, &ConnectPage::backRequested);
 
+    auto *pasteUriBtn = new QPushButton("粘贴口令");
+    pasteUriBtn->setObjectName("ghostButton");
+    pasteUriBtn->setToolTip("从剪贴板粘贴 rc://connect?... 一键填入");
+    pasteUriBtn->setCursor(Qt::PointingHandCursor);
+    connect(pasteUriBtn, &QPushButton::clicked, this, [this]() {
+        if (QClipboard *cb = QApplication::clipboard())
+        {
+            if (!applyPairingUri(cb->text().trimmed()))
+            {
+                setError("剪贴板中不是有效的 rc:// 配对口令");
+            }
+        }
+    });
+
     headerRow->addWidget(logoBadge, 0, Qt::AlignTop);
     headerRow->addLayout(titleCol, 1);
+    headerRow->addWidget(pasteUriBtn, 0, Qt::AlignTop);
     headerRow->addWidget(backBtn, 0, Qt::AlignTop);
 
     // 分段式模式切换（直连 / 经中继）
@@ -183,6 +203,18 @@ ConnectPage::ConnectPage(const AppConfig &seed, QWidget *parent)
     auto *tlsLayout = new QVBoxLayout(tlsFields);
     tlsLayout->setContentsMargins(12, 10, 12, 10);
     tlsLayout->setSpacing(8);
+    auto *saveRow = new QHBoxLayout;
+    saveRow->setSpacing(8);
+    saveDeviceCheck = new QCheckBox("保存到「我的设备」（记住远程密码，下次免同意直连）");
+    saveDeviceCheck->setChecked(true);
+    aliasEdit = new QLineEdit;
+    aliasEdit->setPlaceholderText("设备备注（如：家里电脑）");
+    aliasEdit->setMaximumWidth(190);
+    connect(saveDeviceCheck, &QCheckBox::toggled, aliasEdit, &QLineEdit::setEnabled);
+    saveRow->addWidget(saveDeviceCheck, 1);
+    saveRow->addWidget(aliasEdit);
+    form->addLayout(saveRow);
+
     tlsCheck = new QCheckBox("启用证书 TLS 加密（仅直连模式）");
     tlsCheck->setChecked(seed.useTls);
     auto *caRow = new QHBoxLayout;
@@ -299,6 +331,8 @@ ConnectRequest ConnectPage::readForm() const
 {
     ConnectRequest request;
     request.secret = secretEdit->text().toStdString();
+    request.saveDevice = (saveDeviceCheck != nullptr && saveDeviceCheck->isChecked());
+    request.deviceAlias = (aliasEdit != nullptr) ? aliasEdit->text().trimmed().toStdString() : std::string{};
     if (static_cast<int>(request.secret.size()) < AppConfig::kMinSecretLength)
     {
         request.error = "共享密钥至少需要 8 个字符。";
@@ -340,6 +374,19 @@ void ConnectPage::setError(const QString &text)
 
 void ConnectPage::rememberSuccessful(const ConnectRequest &used)
 {
+    if (used.saveDevice)
+    {
+        SavedDevice dev;
+        dev.alias = used.deviceAlias;
+        dev.useRelay = used.useRelay;
+        dev.host = used.useRelay ? used.relayHost : used.host;
+        dev.port = used.useRelay ? used.relayPort : used.port;
+        dev.room = used.room;
+        dev.secret = used.secret;
+        dev.useTls = used.useTls;
+        dev.tlsCa = used.tlsCa;
+        DeviceBook::upsert(dev);
+    }
     RecentTarget item;
     item.useRelay = used.useRelay;
     item.host = used.useRelay ? used.relayHost : used.host;
@@ -423,4 +470,41 @@ void ConnectPage::reloadRecent()
 void ConnectPage::applyRecentTarget(const RecentTarget &item)
 {
     applyRecent(item);
+}
+
+bool ConnectPage::applyPairingUri(const QString &uri)
+{
+    const QUrl url(uri.trimmed());
+    if (!url.isValid() || url.scheme().compare("rc", Qt::CaseInsensitive) != 0)
+    {
+        return false;
+    }
+    const QUrlQuery q(url);
+    const QString host = q.queryItemValue("h").trimmed();
+    const int port = q.queryItemValue("p").toInt();
+    const QString secret = q.queryItemValue("s");
+    const QString room = q.queryItemValue("room").trimmed();
+    const bool relay = (q.queryItemValue("r") == "1" || !room.isEmpty());
+    if (host.isEmpty())
+    {
+        return false;
+    }
+    setMode(!relay);
+    if (relay)
+    {
+        relayHostEdit->setText(host);
+        if (port > 0 && port <= 65535) relayPortSpin->setValue(port);
+        roomEdit->setText(room);
+    }
+    else
+    {
+        hostEdit->setText(host);
+        if (port > 0 && port <= 65535) portSpin->setValue(port);
+    }
+    if (!secret.isEmpty())
+    {
+        secretEdit->setText(secret);
+    }
+    setError({});
+    return true;
 }

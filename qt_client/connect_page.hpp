@@ -25,6 +25,8 @@ struct ConnectRequest
     std::string secret;
     bool useTls = false;
     std::string tlsCa;
+    bool saveDevice = true;
+    std::string deviceAlias;
     std::string error;
 };
 
@@ -41,6 +43,7 @@ public:
     // 成功连上之后调用。写入的结构里没有密钥。
     void rememberSuccessful(const ConnectRequest &used);
     void applyRecentTarget(const RecentTarget &item);
+    bool applyPairingUri(const QString &uri);
 
 signals:
     void submitRequested();
@@ -64,6 +67,8 @@ private:
     QLineEdit *relayHostEdit = nullptr;
     QSpinBox *relayPortSpin = nullptr;
     QLineEdit *roomEdit = nullptr;
+    QCheckBox *saveDeviceCheck = nullptr;
+    QLineEdit *aliasEdit = nullptr;
     QCheckBox *tlsCheck = nullptr;
     QLineEdit *caEdit = nullptr;
     QPushButton *browseCaBtn = nullptr;

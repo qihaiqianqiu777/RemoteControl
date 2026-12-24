@@ -40,6 +40,7 @@ else()
 endif()
 
 if (WIN32)
+    set(REMOTE_WIN_ICON_RC ${CMAKE_CURRENT_SOURCE_DIR}/assets/app_icon.rc)
     set(REMOTE_SOCKET_LIBS ws2_32)
     set(REMOTE_CAPTURE_LIBS d3d11 dxgi)
     set(REMOTE_SERVER_PLATFORM_LIBS shell32 user32 advapi32)
@@ -104,6 +105,7 @@ endfunction()
 add_executable(RemoteServer
     server/server_main.cpp
     server/viewer_hub.cpp
+    ${REMOTE_WIN_ICON_RC}
 )
 
 target_include_directories(RemoteServer
@@ -147,11 +149,13 @@ endif()
 # ==============================
 
 qt_add_executable(RemoteQtClient
+    ${REMOTE_WIN_ICON_RC}
     qt_client/client_main.cpp
     qt_client/remote_viewer.h
     qt_client/remote_viewer.cpp
     qt_client/remote_viewer_session.cpp
     qt_client/remote_viewer_input.cpp
+    qt_client/device_book.hpp
     qt_client/home_page.hpp
     qt_client/home_page.cpp
     qt_client/mobile_drop_dialog.hpp

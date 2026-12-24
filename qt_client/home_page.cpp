@@ -160,7 +160,7 @@ void HomePage::buildUi()
     recentCardLayout->setContentsMargins(18, 16, 18, 16);
     recentCardLayout->setSpacing(10);
 
-    auto *recentTitle = new QLabel("最近连接");
+    auto *recentTitle = new QLabel("我的设备 · 一键无人值守直连");
     recentTitle->setObjectName("sectionTitle");
     recentCardLayout->addWidget(recentTitle);
 
@@ -270,10 +270,12 @@ void HomePage::reloadRecent()
         delete item;
     }
 
-    const auto items = RecentStore::load(storePath);
-    if (items.empty())
+    const auto devices = DeviceBook::load();
+    const auto recents = RecentStore::load(storePath);
+
+    if (devices.empty() && recents.empty())
     {
-        auto *empty = new QLabel("暂无最近连接记录。\n点击左侧「远程控制」开始首次连接。");
+        auto *empty = new QLabel("暂无已保存的设备。\n点击左侧「远程控制」，勾选“保存到我的设备”后，下次即可免输密码一键直连家里电脑。");
         empty->setObjectName("emptyText");
         empty->setWordWrap(true);
         recentListLayout->addWidget(empty);
@@ -281,23 +283,80 @@ void HomePage::reloadRecent()
         return;
     }
 
-    for (const RecentTarget &item : items)
+    for (const SavedDevice &dev : devices)
     {
-        const QString title = item.useRelay
-                                  ? QString("[中继] %1:%2 / %3")
-                                        .arg(QString::fromStdString(item.host))
-                                        .arg(item.port)
-                                        .arg(QString::fromStdString(item.room))
-                                  : QString("[直连] %1:%2")
-                                        .arg(QString::fromStdString(item.host))
-                                        .arg(item.port);
-        auto *btn = new QPushButton(title);
-        btn->setObjectName("recentItem");
-        btn->setCursor(Qt::PointingHandCursor);
-        connect(btn, &QPushButton::clicked, this, [this, item]() {
-            emit quickConnectRecentRequested(item);
+        auto *row = new QFrame;
+        row->setStyleSheet("QFrame { background: #111723; border: 1px solid #243046; border-radius: 10px; }");
+        auto *rowLay = new QHBoxLayout(row);
+        rowLay->setContentsMargins(10, 8, 8, 8);
+        rowLay->setSpacing(8);
+
+        const QString modeTag = dev.useRelay ? QStringLiteral("中继") : QStringLiteral("直连");
+        const QString addr = dev.useRelay
+                                 ? QString("%1:%2 / %3").arg(QString::fromStdString(dev.host)).arg(dev.port).arg(QString::fromStdString(dev.room))
+                                 : QString("%1:%2").arg(QString::fromStdString(dev.host)).arg(dev.port);
+        const QString labelText = QString("%1\n[%2] %3")
+                                      .arg(QString::fromUtf8(dev.displayName().c_str()), modeTag, addr);
+
+        auto *pickBtn = new QPushButton(labelText);
+        pickBtn->setCursor(Qt::PointingHandCursor);
+        pickBtn->setStyleSheet(
+            "QPushButton { text-align: left; background: transparent; border: none; color: #f1f5f9; font-size: 12.5px; font-weight: 600; padding: 2px 4px; }"
+            "QPushButton:hover { color: #60a5fa; }");
+        connect(pickBtn, &QPushButton::clicked, this, [this, dev]() {
+            emit directConnectDeviceRequested(dev);
         });
-        recentListLayout->addWidget(btn);
+
+        auto *badge = new QLabel(dev.hasSecret() ? "无人值守" : "需密钥");
+        badge->setStyleSheet(dev.hasSecret()
+                                 ? "font-size: 11px; font-weight: 700; color: #34d399; background: rgba(16,185,129,0.14); border: 1px solid rgba(16,185,129,0.35); border-radius: 6px; padding: 3px 6px;"
+                                 : "font-size: 11px; color: #94a3b8; background: #182032; border-radius: 6px; padding: 3px 6px;");
+
+        auto *delBtn = new QPushButton("×");
+        delBtn->setFixedSize(24, 24);
+        delBtn->setCursor(Qt::PointingHandCursor);
+        delBtn->setStyleSheet(
+            "QPushButton { background: transparent; border: none; color: #64748b; font-size: 15px; font-weight: 700; border-radius: 6px; }"
+            "QPushButton:hover { background: rgba(239,68,68,0.2); color: #fca5a5; }");
+        const std::string key = dev.uniqueKey();
+        connect(delBtn, &QPushButton::clicked, this, [this, key]() {
+            DeviceBook::removeByKey(key);
+            reloadRecent();
+        });
+
+        rowLay->addWidget(pickBtn, 1);
+        rowLay->addWidget(badge);
+        rowLay->addWidget(delBtn);
+        recentListLayout->addWidget(row);
+    }
+
+    if (!recents.empty())
+    {
+        if (!devices.empty())
+        {
+            auto *sep = new QLabel("其他最近连接");
+            sep->setObjectName("emptyText");
+            sep->setStyleSheet("font-size: 12px; color: #64748b; padding-top: 6px; background: transparent;");
+            recentListLayout->addWidget(sep);
+        }
+        for (const RecentTarget &item : recents)
+        {
+            const QString title = item.useRelay
+                                      ? QString("[中继] %1:%2 / %3")
+                                            .arg(QString::fromStdString(item.host))
+                                            .arg(item.port)
+                                            .arg(QString::fromStdString(item.room))
+                                      : QString("[直连] %1:%2")
+                                            .arg(QString::fromStdString(item.host))
+                                            .arg(item.port);
+            auto *btn = new QPushButton(title);
+            btn->setObjectName("recentItem");
+            btn->setCursor(Qt::PointingHandCursor);
+            connect(btn, &QPushButton::clicked, this, [this, item]() {
+                emit quickConnectRecentRequested(item);
+            });
+            recentListLayout->addWidget(btn);
+        }
     }
     recentListLayout->addStretch(1);
 }

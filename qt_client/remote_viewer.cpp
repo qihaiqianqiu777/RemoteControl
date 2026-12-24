@@ -4,7 +4,9 @@
 
 #include "auth_session.hpp"
 #include "log.hpp"
+#include "app_icon_data.hpp"
 #include "home_page.hpp"
+#include <QIcon>
 #include "mobile_drop_dialog.hpp"
 #include "session_toolbar.hpp"
 #include "settings_dialog.hpp"
@@ -58,6 +60,15 @@ RemoteViewer::RemoteViewer(const AppConfig &config, QWidget *parent)
 {
     buildUi();
     setWindowTitle("RemoteControl");
+    {
+        QPixmap iconPm;
+        if (iconPm.loadFromData(kAppIconPngData, static_cast<unsigned int>(kAppIconPngSize), "PNG"))
+        {
+            const QIcon appIcon(iconPm);
+            setWindowIcon(appIcon);
+            QApplication::setWindowIcon(appIcon);
+        }
+    }
     resize(1120, 720);
     setMinimumSize(780, 540);
     setAcceptDrops(true);
@@ -157,6 +168,53 @@ void RemoteViewer::buildUi()
     connect(homePage, &HomePage::openMobileDropRequested, this, &RemoteViewer::onOpenMobileDrop);
     connect(homePage, &HomePage::openReceiveDirRequested, this, &RemoteViewer::onOpenReceiveDir);
     connect(homePage, &HomePage::openSettingsRequested, this, &RemoteViewer::onOpenSettings);
+    connect(homePage, &HomePage::directConnectDeviceRequested, this, [this](const SavedDevice &dev) {
+        if (!dev.hasSecret())
+        {
+            RecentTarget rt;
+            rt.useRelay = dev.useRelay;
+            rt.host = dev.host;
+            rt.port = dev.port;
+            rt.room = dev.room;
+            rt.useTls = dev.useTls;
+            rt.tlsCa = dev.tlsCa;
+            connectPage->applyRecentTarget(rt);
+            showConnectPage();
+            connectPage->focusSecret();
+            return;
+        }
+        config.useRelay = dev.useRelay;
+        if (dev.useRelay)
+        {
+            config.relayHost = dev.host;
+            config.relayPort = dev.port;
+            config.room = dev.room;
+        }
+        else
+        {
+            config.host = dev.host;
+            config.port = dev.port;
+            config.room.clear();
+        }
+        config.secret = dev.secret;
+        config.useTls = dev.useTls;
+        config.tlsCa = dev.tlsCa;
+
+        lastRequest = {};
+        lastRequest.useRelay = dev.useRelay;
+        lastRequest.host = dev.host;
+        lastRequest.port = dev.port;
+        lastRequest.relayHost = dev.host;
+        lastRequest.relayPort = dev.port;
+        lastRequest.room = dev.room;
+        lastRequest.secret = dev.secret;
+        lastRequest.useTls = dev.useTls;
+        lastRequest.tlsCa = dev.tlsCa;
+        lastRequest.saveDevice = true;
+        lastRequest.deviceAlias = dev.alias;
+        notedRecent = false;
+        start();
+    });
     connect(homePage, &HomePage::quickConnectRecentRequested, this, [this](const RecentTarget &item) {
         connectPage->applyRecentTarget(item);
         showConnectPage();
