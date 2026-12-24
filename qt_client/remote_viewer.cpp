@@ -193,9 +193,9 @@ QWidget *RemoteViewer::buildSessionPage()
     toastTimer->setSingleShot(true);
     connect(toastTimer, &QTimer::timeout, toastLabel, &QLabel::hide);
 
-    overlayWidget = new QWidget(scroll->viewport());
-    overlayWidget->setObjectName("overlayBackdrop");
-    auto *overlayOuter = new QVBoxLayout(overlayWidget);
+    overlayLabel = new QWidget(scroll->viewport());
+    overlayLabel->setObjectName("overlayBackdrop");
+    auto *overlayOuter = new QVBoxLayout(overlayLabel);
     overlayOuter->addStretch(1);
 
     auto *overlayRow = new QHBoxLayout;
@@ -235,7 +235,7 @@ QWidget *RemoteViewer::buildSessionPage()
     overlayRow->addStretch(1);
     overlayOuter->addLayout(overlayRow);
     overlayOuter->addStretch(1);
-    overlayWidget->hide();
+    overlayLabel->hide();
 
     layout->addWidget(toolbar);
     layout->addWidget(scroll, 1);
@@ -507,19 +507,19 @@ void RemoteViewer::positionChrome()
             std::max(12, view.height() - toastLabel->height() - 24));
         toastLabel->raise();
     }
-    if (overlayWidget != nullptr)
+    if (overlayLabel != nullptr)
     {
-        overlayWidget->setGeometry(0, 0, view.width(), view.height());
-        if (overlayWidget->isVisible())
+        overlayLabel->setGeometry(0, 0, view.width(), view.height());
+        if (overlayLabel->isVisible())
         {
-            overlayWidget->raise();
+            overlayLabel->raise();
         }
     }
 }
 
 void RemoteViewer::setOverlay(bool visible, const QString &title, const QString &detail, bool showBackButton)
 {
-    if (overlayWidget == nullptr)
+    if (overlayLabel == nullptr)
     {
         return;
     }
@@ -527,12 +527,12 @@ void RemoteViewer::setOverlay(bool visible, const QString &title, const QString 
     overlayDetail->setText(detail);
     overlayDetail->setVisible(!detail.isEmpty());
     overlayBackButton->setVisible(showBackButton);
-    overlayWidget->setVisible(visible);
+    overlayLabel->setVisible(visible);
     if (visible)
     {
         scroll->viewport()->setCursor(Qt::ArrowCursor);
         positionChrome();
-        overlayWidget->raise();
+        overlayLabel->raise();
     }
     else
     {

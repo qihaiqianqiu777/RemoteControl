@@ -181,7 +181,7 @@ private:
     QLabel *infoLabel = nullptr;
     QLabel *toastLabel = nullptr;
     QTimer *toastTimer = nullptr;
-    QWidget *overlayWidget = nullptr;
+    QWidget *overlayLabel = nullptr;
     QFrame *overlayCard = nullptr;
     QLabel *overlayTitle = nullptr;
     QLabel *overlayDetail = nullptr;
