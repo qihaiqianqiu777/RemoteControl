@@ -183,7 +183,6 @@ void RemoteViewer::buildUi()
             connectPage->focusSecret();
             return;
         }
-        config.useRelay = dev.useRelay;
         if (dev.useRelay)
         {
             config.relayHost = dev.host;
@@ -192,6 +191,8 @@ void RemoteViewer::buildUi()
         }
         else
         {
+            config.relayHost.clear();
+            config.relayPort = 0;
             config.host = dev.host;
             config.port = dev.port;
             config.room.clear();

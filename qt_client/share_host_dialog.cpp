@@ -214,7 +214,7 @@ void ShareHostDialog::buildUi()
 
     // 外网中继一键开关与配置区
     relayCheck = new QCheckBox("启用外网中继（手机 5G / 在外面也能直接连回家）");
-    relayCheck->setChecked(seedConfig.useRelay || !seedConfig.relayHost.empty());
+    relayCheck->setChecked(!seedConfig.relayHost.empty());
     cardLayout->addWidget(relayCheck);
 
     relayBox = new QWidget;
