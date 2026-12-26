@@ -27,6 +27,7 @@ import androidx.appcompat.app.AppCompatActivity
 import com.remotecontrol.android.net.RemoteClientSession
 import com.remotecontrol.android.net.RemoteSessionListener
 import com.remotecontrol.android.net.SessionConfig
+import com.remotecontrol.android.ui.NativeTokens
 import com.remotecontrol.android.video.H264HardwareDecoder
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -65,6 +66,7 @@ class RemoteSessionActivity : AppCompatActivity(), SurfaceHolder.Callback, Remot
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        AppLogger.init(this)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
         val config = SessionConfig(
@@ -92,22 +94,25 @@ class RemoteSessionActivity : AppCompatActivity(), SurfaceHolder.Callback, Remot
         val barScroll = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
         }
+        val darkTokens = NativeTokens.Dark
         val toolbar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#CC141B27"))
-                cornerRadius = dp(12).toFloat()
-                setStroke(dp(1), Color.parseColor("#33415C"))
+                setColor(darkTokens.glass)
+                cornerRadius = dp(999).toFloat()
+                setStroke(dp(1), darkTokens.rimTop)
             }
-            setPadding(dp(10), dp(6), dp(10), dp(6))
+            setPadding(dp(14), dp(6), dp(10), dp(6))
         }
 
         statusText = TextView(this).apply {
             text = "连接中..."
-            setTextColor(Color.parseColor("#93C5FD"))
-            textSize = 12f
-            setPadding(dp(4), 0, dp(10), 0)
+            setTextColor(darkTokens.tint)
+            textSize = 12.5f
+            typeface = NativeTokens.Type.semibold
+            fontFeatureSettings = "tnum"
+            setPadding(dp(4), 0, dp(12), 0)
         }
         toolbar.addView(statusText)
 
@@ -125,7 +130,8 @@ class RemoteSessionActivity : AppCompatActivity(), SurfaceHolder.Callback, Remot
         toolbar.addView(toolBtn("键盘/快捷键") { showKeyboardDialog() }, toolBtnParams())
         toolbar.addView(toolBtn("传文件") { filePicker.launch(arrayOf("*/*")) }, toolBtnParams())
         toolbar.addView(toolBtn("发剪贴板") { sendLocalClipboard() }, toolBtnParams())
-        toolbar.addView(toolBtn("断开", "#991B1B") { finish() }, toolBtnParams())
+        toolbar.addView(toolBtn("日志") { startActivity(android.content.Intent(this, LogViewerActivity::class.java)) }, toolBtnParams())
+        toolbar.addView(toolBtn("断开", "#3B2220", "#F08C7B") { finish() }, toolBtnParams())
 
         barScroll.addView(toolbar)
         val barLp = FrameLayout.LayoutParams(
@@ -174,6 +180,7 @@ class RemoteSessionActivity : AppCompatActivity(), SurfaceHolder.Callback, Remot
     }
 
     override fun onStreamInfo(captureW: Int, captureH: Int, frameW: Int, frameH: Int) {
+        AppLogger.i("Video", "收到视频流信息: 采集 ${captureW}x${captureH}, 编码 ${frameW}x${frameH}")
         if (captureW > 0 && captureH > 0) {
             captureWidth = captureW
             captureHeight = captureH
@@ -205,6 +212,7 @@ class RemoteSessionActivity : AppCompatActivity(), SurfaceHolder.Callback, Remot
     }
 
     override fun onFileAck(transferId: Int, status: Int, message: String) {
+        if (status == 0) AppLogger.i("File", "文件传输成功 #$transferId: $message") else AppLogger.e("File", "文件传输失败 #$transferId: $message")
         runOnUiThread {
             val tip = if (status == 0) "文件已保存到电脑：$message" else "文件传输失败：$message"
             Toast.makeText(this, tip, Toast.LENGTH_LONG).show()
@@ -213,6 +221,7 @@ class RemoteSessionActivity : AppCompatActivity(), SurfaceHolder.Callback, Remot
     }
 
     override fun onDisconnected(reason: String) {
+        AppLogger.w("Session", "远程会话结束: $reason")
         runOnUiThread {
             Toast.makeText(this, reason, Toast.LENGTH_LONG).show()
             finish()
@@ -381,20 +390,26 @@ class RemoteSessionActivity : AppCompatActivity(), SurfaceHolder.Callback, Remot
             .show()
     }
 
-    private fun toolBtn(text: String, bgHex: String = "#232D40", onClick: () -> Unit): Button {
+    private fun toolBtn(
+        text: String,
+        bgHex: String = "#2A2A2E",
+        textHex: String = "#F5F5F7",
+        onClick: () -> Unit
+    ): Button {
         return Button(this).apply {
             this.text = text
             isAllCaps = false
             textSize = 12f
-            setTextColor(Color.WHITE)
+            typeface = NativeTokens.Type.medium
+            setTextColor(Color.parseColor(textHex))
             minimumHeight = 0
             minHeight = 0
             minimumWidth = 0
             minWidth = 0
-            setPadding(dp(10), dp(6), dp(10), dp(6))
+            setPadding(dp(12), dp(6), dp(12), dp(6))
             background = GradientDrawable().apply {
                 setColor(Color.parseColor(bgHex))
-                cornerRadius = dp(8).toFloat()
+                cornerRadius = dp(999).toFloat()
             }
             setOnClickListener { onClick() }
         }

@@ -27,6 +27,12 @@
 #include <algorithm>
 #include <fstream>
 #include <random>
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 namespace
 {
@@ -79,6 +85,11 @@ ShareHostDialog::ShareHostDialog(const AppConfig &config, QWidget *parent)
 
     serverProc = new QProcess(this);
     serverProc->setProcessChannelMode(QProcess::MergedChannels);
+#if defined(_WIN32)
+    serverProc->setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments *args) {
+        args->flags |= CREATE_NO_WINDOW;
+    });
+#endif
     connect(serverProc, &QProcess::readyReadStandardOutput, this, [this]() {
         const QString chunk = QString::fromUtf8(serverProc->readAllStandardOutput());
         if (!chunk.isEmpty())

@@ -145,6 +145,50 @@ public:
         saveAll(items, path);
     }
 
+    static bool renameByKey(const std::string &key, const std::string &newAlias, const std::string &path = defaultPath())
+    {
+        auto items = load(path);
+        bool updated = false;
+        for (auto &d : items)
+        {
+            if (d.uniqueKey() == key)
+            {
+                d.alias = newAlias;
+                updated = true;
+                break;
+            }
+        }
+        if (updated)
+        {
+            saveAll(items, path);
+        }
+        return updated;
+    }
+
+    static void upsertFromRecent(const RecentTarget &rt, const std::string &alias, const std::string &path = defaultPath())
+    {
+        SavedDevice d;
+        d.alias = alias;
+        d.useRelay = rt.useRelay;
+        d.host = rt.host;
+        d.port = rt.port;
+        d.room = rt.room;
+        d.useTls = rt.useTls;
+        d.tlsCa = rt.tlsCa;
+        auto items = load(path);
+        const std::string key = d.uniqueKey();
+        for (auto &existing : items)
+        {
+            if (existing.uniqueKey() == key)
+            {
+                existing.alias = alias;
+                saveAll(items, path);
+                return;
+            }
+        }
+        upsert(d, path);
+    }
+
 private:
     static std::string escape(const std::string &s)
     {

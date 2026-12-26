@@ -1,11 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.RemoteControl" parent="Theme.Material3.Dark.NoActionBar">
-        <item name="colorPrimary">#3B82F6</item>
-        <item name="colorOnPrimary">#FFFFFF</item>
-        <item name="colorSecondary">#6366F1</item>
-        <item name="android:windowBackground">#0F141E</item>
-        <item name="android:statusBarColor">#0F141E</item>
-        <item name="android:navigationBarColor">#0F141E</item>
+    <style name="Theme.RemoteControl" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="colorPrimary">#B4791F</item>
+        <item name="colorOnPrimary">#111113</item>
+        <item name="colorSecondary">#F2C97A</item>
+        <item name="android:windowBackground">#F6F6F4</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">true</item>
     </style>
 </resources>

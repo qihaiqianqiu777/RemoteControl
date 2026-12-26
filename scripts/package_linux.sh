@@ -5,7 +5,11 @@ BUILD_DIR="${1:-build-release}"
 OUT_DIR="${2:-dist}"
 STAGE_DIR="${OUT_DIR}/RemoteControl-linux-x64"
 
-cmake -S . -B "${BUILD_DIR}" -DCMAKE_BUILD_TYPE=Release
+EXTRA_CMAKE_ARGS=()
+if [ -n "${REMOTE_APP_VERSION:-}" ]; then
+    EXTRA_CMAKE_ARGS+=("-DREMOTE_APP_VERSION=${REMOTE_APP_VERSION}")
+fi
+cmake -S . -B "${BUILD_DIR}" -DCMAKE_BUILD_TYPE=Release "${EXTRA_CMAKE_ARGS[@]}"
 cmake --build "${BUILD_DIR}" -j"$(nproc)"
 ctest --test-dir "${BUILD_DIR}" --output-on-failure
 

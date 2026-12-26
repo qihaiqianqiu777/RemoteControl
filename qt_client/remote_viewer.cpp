@@ -10,7 +10,11 @@
 #include "mobile_drop_dialog.hpp"
 #include "session_toolbar.hpp"
 #include "settings_dialog.hpp"
+#include "client_log_store.hpp"
+#include "floating_ball.hpp"
+#include "log_viewer_dialog.hpp"
 #include "share_host_dialog.hpp"
+#include "update_checker.hpp"
 #include <QDesktopServices>
 #include <QDir>
 
@@ -32,6 +36,7 @@
 #include <QStackedWidget>
 #include <QTimer>
 #include <QUrl>
+#include <QUrlQuery>
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -60,6 +65,7 @@ RemoteViewer::RemoteViewer(const AppConfig &config, QWidget *parent)
 {
     buildUi();
     setWindowTitle("RemoteControl");
+    ClientLogStore::instance().info(QStringLiteral("App"), QStringLiteral("桌面客户端启动 (v%1)").arg(UpdateChecker::currentVersion()));
     {
         QPixmap iconPm;
         if (iconPm.loadFromData(kAppIconPngData, static_cast<unsigned int>(kAppIconPngSize), "PNG"))
@@ -85,10 +91,51 @@ RemoteViewer::RemoteViewer(const AppConfig &config, QWidget *parent)
     {
         Log::error("H264 decoder init failed");
     }
+
+    updateChecker = new UpdateChecker(this);
+    connect(updateChecker, &UpdateChecker::updateAvailable, this, [this](const ReleaseUpdateInfo &info) {
+        if (homePage != nullptr)
+        {
+            homePage->setUpdateBadge(info.tagName);
+        }
+    });
+    QTimer::singleShot(2500, this, [this]() {
+        if (updateChecker != nullptr)
+        {
+            updateChecker->checkForUpdates(true);
+        }
+    });
+
+    floatingBall = new FloatingBall(nullptr);
+    connect(floatingBall, &FloatingBall::openMainWindowRequested, this, &RemoteViewer::bringMainWindowToFront);
+    connect(floatingBall, &FloatingBall::openRemoteControlRequested, this, [this]() {
+        bringMainWindowToFront();
+        showConnectPage();
+    });
+    connect(floatingBall, &FloatingBall::openShareHostRequested, this, [this]() {
+        bringMainWindowToFront();
+        onOpenShareHost();
+    });
+    connect(floatingBall, &FloatingBall::openMobileDropRequested, this, [this]() {
+        bringMainWindowToFront();
+        onOpenMobileDrop();
+    });
+    connect(floatingBall, &FloatingBall::openReceiveDirRequested, this, &RemoteViewer::onOpenReceiveDir);
+    connect(floatingBall, &FloatingBall::checkUpdateRequested, this, [this]() {
+        bringMainWindowToFront();
+        onCheckUpdates();
+    });
+    floatingBall->show();
 }
 
 RemoteViewer::~RemoteViewer()
 {
+    if (floatingBall != nullptr)
+    {
+        floatingBall->close();
+        delete floatingBall;
+        floatingBall = nullptr;
+    }
     stopSession();
 }
 
@@ -168,6 +215,10 @@ void RemoteViewer::buildUi()
     connect(homePage, &HomePage::openMobileDropRequested, this, &RemoteViewer::onOpenMobileDrop);
     connect(homePage, &HomePage::openReceiveDirRequested, this, &RemoteViewer::onOpenReceiveDir);
     connect(homePage, &HomePage::openSettingsRequested, this, &RemoteViewer::onOpenSettings);
+    connect(homePage, &HomePage::openLogsRequested, this, &RemoteViewer::onOpenLogs);
+    connect(homePage, &HomePage::checkUpdateRequested, this, &RemoteViewer::onCheckUpdates);
+    connect(homePage, &HomePage::toggleFloatingBallRequested, this, &RemoteViewer::onToggleFloatingBall);
+    connect(homePage, &HomePage::quickUriConnectRequested, this, &RemoteViewer::onQuickUriConnect);
     connect(homePage, &HomePage::directConnectDeviceRequested, this, [this](const SavedDevice &dev) {
         if (!dev.hasSecret())
         {
@@ -282,10 +333,10 @@ QWidget *RemoteViewer::buildSessionPage()
     overlayRow->addStretch(1);
     overlayCard = new QFrame;
     overlayCard->setObjectName("overlayCard");
-    overlayCard->setFixedWidth(380);
+    overlayCard->setFixedWidth(460);
     auto *cardLayout = new QVBoxLayout(overlayCard);
-    cardLayout->setContentsMargins(24, 22, 24, 22);
-    cardLayout->setSpacing(10);
+    cardLayout->setContentsMargins(26, 24, 26, 22);
+    cardLayout->setSpacing(12);
 
     overlayTitle = new QLabel;
     overlayTitle->setObjectName("overlayTitle");
@@ -294,11 +345,20 @@ QWidget *RemoteViewer::buildSessionPage()
 
     overlayDetail = new QLabel;
     overlayDetail->setObjectName("overlayDetail");
-    overlayDetail->setAlignment(Qt::AlignCenter);
+    overlayDetail->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
     overlayDetail->setWordWrap(true);
 
+    overlayRetryButton = new QPushButton("立即重试");
+    overlayRetryButton->setObjectName("primaryButton");
+    overlayRetryButton->setCursor(Qt::PointingHandCursor);
+    overlayRetryButton->hide();
+    connect(overlayRetryButton, &QPushButton::clicked, this, [this]() {
+        stopSession();
+        start();
+    });
+
     overlayBackButton = new QPushButton("返回修改连接设置");
-    overlayBackButton->setObjectName("primaryButton");
+    overlayBackButton->setObjectName("ghostButton");
     overlayBackButton->setCursor(Qt::PointingHandCursor);
     overlayBackButton->hide();
     connect(overlayBackButton, &QPushButton::clicked, this, [this]() {
@@ -306,10 +366,15 @@ QWidget *RemoteViewer::buildSessionPage()
         connectPage->focusSecret();
     });
 
+    auto *overlayBtnRow = new QHBoxLayout;
+    overlayBtnRow->setSpacing(10);
+    overlayBtnRow->addWidget(overlayBackButton, 1);
+    overlayBtnRow->addWidget(overlayRetryButton, 1);
+
     cardLayout->addWidget(overlayTitle);
     cardLayout->addWidget(overlayDetail);
-    cardLayout->addSpacing(4);
-    cardLayout->addWidget(overlayBackButton);
+    cardLayout->addSpacing(6);
+    cardLayout->addLayout(overlayBtnRow);
 
     overlayRow->addWidget(overlayCard);
     overlayRow->addStretch(1);
@@ -376,6 +441,10 @@ void RemoteViewer::onOpenShareHost()
                     {
                         homePage->setHostSummary(running, summary);
                     }
+                    if (floatingBall != nullptr)
+                    {
+                        floatingBall->setHostRunning(running);
+                    }
                 });
     }
     shareHostDialog->show();
@@ -410,8 +479,145 @@ void RemoteViewer::onOpenSettings()
         if (homePage != nullptr)
         {
             homePage->updateReceiveDir(QString::fromStdString(config.receiveDir));
+            homePage->updateSeedConfig(config);
         }
     }
+}
+
+void RemoteViewer::onOpenLogs()
+{
+    LogViewerDialog dlg(this);
+    dlg.exec();
+}
+
+void RemoteViewer::onCheckUpdates()
+{
+    if (updateChecker == nullptr)
+    {
+        return;
+    }
+    if (updateChecker->hasCachedUpdate())
+    {
+        updateChecker->showCachedUpdateDialog();
+    }
+    else
+    {
+        updateChecker->checkForUpdates(false);
+    }
+}
+
+void RemoteViewer::onToggleFloatingBall()
+{
+    if (floatingBall == nullptr)
+    {
+        return;
+    }
+    if (floatingBall->isVisible())
+    {
+        floatingBall->hide();
+    }
+    else
+    {
+        floatingBall->show();
+        floatingBall->raise();
+    }
+}
+
+void RemoteViewer::bringMainWindowToFront()
+{
+    if (isMinimized())
+    {
+        showNormal();
+    }
+    show();
+    raise();
+    activateWindow();
+}
+
+void RemoteViewer::onQuickUriConnect(const QString &rawText)
+{
+    const QString text = rawText.trimmed();
+    if (text.isEmpty())
+    {
+        showConnectPage();
+        return;
+    }
+
+    if (text.startsWith("rc://", Qt::CaseInsensitive))
+    {
+        const QUrl url(text);
+        const QUrlQuery q(url);
+        const QString host = q.queryItemValue("h").trimmed();
+        const int port = q.queryItemValue("p").toInt();
+        const QString secret = q.queryItemValue("s");
+        const QString room = q.queryItemValue("room").trimmed();
+        const bool isRelay = (q.queryItemValue("r") == "1" || !room.isEmpty());
+        if (!host.isEmpty())
+        {
+            SavedDevice dev;
+            dev.useRelay = isRelay;
+            dev.host = host.toStdString();
+            dev.port = static_cast<unsigned short>(port > 0 && port <= 65535 ? port : 9999);
+            dev.room = room.toStdString();
+            dev.secret = secret.toStdString();
+            if (dev.hasSecret())
+            {
+                if (dev.useRelay)
+                {
+                    config.relayHost = dev.host;
+                    config.relayPort = dev.port;
+                    config.room = dev.room;
+                }
+                else
+                {
+                    config.relayHost.clear();
+                    config.relayPort = 0;
+                    config.host = dev.host;
+                    config.port = dev.port;
+                    config.room.clear();
+                }
+                config.secret = dev.secret;
+                lastRequest = {};
+                lastRequest.useRelay = dev.useRelay;
+                lastRequest.host = dev.host;
+                lastRequest.port = dev.port;
+                lastRequest.relayHost = dev.host;
+                lastRequest.relayPort = dev.port;
+                lastRequest.room = dev.room;
+                lastRequest.secret = dev.secret;
+                lastRequest.saveDevice = true;
+                notedRecent = false;
+                start();
+                return;
+            }
+        }
+    }
+
+    RecentTarget rt;
+    rt.useRelay = false;
+    rt.port = 9999;
+    const int colon = text.lastIndexOf(':');
+    if (colon > 0 && colon + 1 < text.size())
+    {
+        bool ok = false;
+        const int p = text.mid(colon + 1).toInt(&ok);
+        if (ok && p > 0 && p <= 65535)
+        {
+            rt.host = text.left(colon).trimmed().toStdString();
+            rt.port = static_cast<unsigned short>(p);
+        }
+        else
+        {
+            rt.host = text.toStdString();
+        }
+    }
+    else
+    {
+        rt.host = text.toStdString();
+    }
+    connectPage->applyRecentTarget(rt);
+    showConnectPage();
+    connectPage->focusSecret();
 }
 
 void RemoteViewer::showConnectPage()
@@ -675,6 +881,10 @@ void RemoteViewer::setOverlay(bool visible, const QString &title, const QString 
     overlayDetail->setText(detail);
     overlayDetail->setVisible(!detail.isEmpty());
     overlayBackButton->setVisible(showBackButton);
+    if (overlayRetryButton != nullptr)
+    {
+        overlayRetryButton->setVisible(showBackButton && !title.startsWith("连接中"));
+    }
     overlayLabel->setVisible(visible);
     if (visible)
     {
@@ -785,11 +995,22 @@ void RemoteViewer::accountFrame(int byteSize)
 
 void RemoteViewer::setConnectionStatus(QString status)
 {
-    connectionStatus = std::move(status);
+    QString shortTitle = status;
+    QString explicitDetail;
+    const int nl = status.indexOf('
+');
+    if (nl >= 0)
+    {
+        shortTitle = status.left(nl).trimmed();
+        explicitDetail = status.mid(nl + 1).trimmed();
+    }
+    connectionStatus = shortTitle;
+
     QString color = "#8b93a7";
     if (connectionStatus.startsWith("已连接"))
     {
         color = "#34d399";
+        lastConnectDetail.clear();
         setOverlay(false, {});
         if (!notedRecent)
         {
@@ -800,17 +1021,40 @@ void RemoteViewer::setConnectionStatus(QString status)
     else if (connectionStatus.startsWith("认证失败"))
     {
         color = "#f87171";
-        setOverlay(true, "共享密钥认证失败", "请确认密钥与被控端一致后重新连接。", true);
+        setOverlay(true, "共享密钥认证失败",
+                   explicitDetail.isEmpty()
+                       ? QStringLiteral("已连上目标主机，但安全密码校验未通过。
+请核对电脑端「共享本机」里显示的固定安全密码。")
+                       : explicitDetail,
+                   true);
     }
-    else if (connectionStatus.startsWith("连接失败") || connectionStatus.startsWith("已断开"))
+    else if (connectionStatus.startsWith("连接失败") || connectionStatus.startsWith("已断开") ||
+             connectionStatus.startsWith("目标拒绝连接") || connectionStatus.startsWith("连接超时") ||
+             connectionStatus.startsWith("网络不可达") || connectionStatus.startsWith("无法解析") ||
+             connectionStatus.startsWith("中继") || connectionStatus.startsWith("已暂停"))
     {
         color = "#fbbf24";
-        setOverlay(true, connectionStatus, "正在自动尝试恢复连接，你也可以随时返回修改地址。", true);
+        if (!explicitDetail.isEmpty())
+        {
+            lastConnectDetail = explicitDetail;
+        }
+        setOverlay(true, connectionStatus,
+                   lastConnectDetail.isEmpty()
+                       ? QStringLiteral("正在自动尝试恢复连接，你也可以随时返回修改地址。")
+                       : lastConnectDetail,
+                   true);
     }
     else if (connectionStatus.startsWith("连接中"))
     {
         color = "#60a5fa";
-        setOverlay(true, connectionStatus, "正在与被控端建立加密通道...", true);
+        setOverlay(true, connectionStatus,
+                   lastConnectDetail.isEmpty()
+                       ? QStringLiteral("正在与被控端建立加密通道...")
+                       : (QStringLiteral("正在自动重试...
+
+上次失败原因：
+") + lastConnectDetail),
+                   true);
     }
     if (toolbar != nullptr)
     {

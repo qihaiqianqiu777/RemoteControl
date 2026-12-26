@@ -1,6 +1,7 @@
 // 一条观看会话：握手、收包、解码、剪贴板/文件回执，以及异步命令发送线程。
 // 界面在 remote_viewer.cpp，键鼠坐标在 remote_viewer_input.cpp。
 #include "remote_viewer.h"
+#include "client_log_store.hpp"
 
 #include "auth_session.hpp"
 #include "log.hpp"
@@ -22,7 +23,10 @@
 
 #ifdef _WIN32
 #include <winsock2.h>
+#include <ws2tcpip.h>
 #else
+#include <cerrno>
+#include <netdb.h>
 #include <sys/socket.h>
 #endif
 
@@ -31,6 +35,114 @@ namespace
 
 constexpr std::size_t kMaxClientSendQueue = 256;
 constexpr std::size_t kFileUploadQueueHighWater = 48;
+
+struct ConnectDiag
+{
+    bool ok = false;
+    bool dnsFailed = false;
+    int errCode = 0;
+};
+
+ConnectDiag connectTcpWithDiag(SOCKET sock, const char *host, unsigned short port)
+{
+    ConnectDiag diag;
+    addrinfo hints{};
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
+
+    const std::string portStr = std::to_string(port);
+    addrinfo *res = nullptr;
+    const int gai = ::getaddrinfo(host, portStr.c_str(), &hints, &res);
+    if (gai != 0 || res == nullptr)
+    {
+        diag.dnsFailed = true;
+        diag.errCode = gai;
+        return diag;
+    }
+
+    int lastErr = 0;
+    for (addrinfo *p = res; p != nullptr; p = p->ai_next)
+    {
+        if (::connect(sock, p->ai_addr, static_cast<int>(p->ai_addrlen)) == 0)
+        {
+            ::freeaddrinfo(res);
+            diag.ok = true;
+            return diag;
+        }
+#ifdef _WIN32
+        lastErr = WSAGetLastError();
+#else
+        lastErr = errno;
+#endif
+    }
+    ::freeaddrinfo(res);
+    diag.errCode = lastErr;
+    return diag;
+}
+
+QString buildConnectErrorStatus(const ConnectDiag &diag, const std::string &host, unsigned short port, bool useRelay)
+{
+    const QString endpoint = QString("%1:%2").arg(QString::fromStdString(host)).arg(port);
+    const QString roleName = useRelay ? QStringLiteral("中继服务器") : QStringLiteral("被控端电脑");
+
+    if (diag.dnsFailed)
+    {
+        return QStringLiteral("无法解析地址 %1
+请检查 IP 或域名是否拼写正确、是否有多余空格，以及本机网络连接是否正常。")
+            .arg(endpoint);
+    }
+
+#ifdef _WIN32
+    const bool refused = (diag.errCode == WSAECONNREFUSED);
+    const bool timedOut = (diag.errCode == WSAETIMEDOUT);
+    const bool unreachable = (diag.errCode == WSAENETUNREACH || diag.errCode == WSAEHOSTUNREACH);
+    const bool reset = (diag.errCode == WSAECONNRESET);
+#else
+    const bool refused = (diag.errCode == ECONNREFUSED);
+    const bool timedOut = (diag.errCode == ETIMEDOUT);
+    const bool unreachable = (diag.errCode == ENETUNREACH || diag.errCode == EHOSTUNREACH);
+    const bool reset = (diag.errCode == ECONNRESET);
+#endif
+
+    if (refused)
+    {
+        if (useRelay)
+        {
+            return QStringLiteral("目标拒绝连接（错误码 %1）
+已找到中继主机 %2，但中继服务未在该端口监听。
+请检查：① 服务器上 RemoteRelay 是否正在运行；② 端口是否一致（默认 9000）；③ 云服务器安全组/防火墙是否放行。")
+                .arg(diag.errCode).arg(endpoint);
+        }
+        return QStringLiteral("目标拒绝连接（错误码 %1）
+已找到主机 %2，但对方端口未监听。
+请检查：① 对方电脑是否已点击「共享本机」启动被控端；② 端口号是否一致（直连默认 9999）；③ 对方防火墙是否拦截了该端口。")
+            .arg(diag.errCode).arg(endpoint);
+    }
+    if (timedOut)
+    {
+        return QStringLiteral("连接超时（错误码 %1）
+等待 %2（%3）响应超时。
+请检查：① 双方是否在同一局域网或已连入同一虚拟局域网（如 Tailscale）；② IP 地址是否已变动；③ 对方防火墙是否静默丢弃了连接。")
+            .arg(diag.errCode).arg(roleName, endpoint);
+    }
+    if (unreachable)
+    {
+        return QStringLiteral("网络不可达（错误码 %1）
+当前网络无法路由到 %2。
+请检查本机 Wi-Fi/网线连接，或跨网场景下改用「跨网中继 / Tailscale」模式。")
+            .arg(diag.errCode).arg(endpoint);
+    }
+    if (reset)
+    {
+        return QStringLiteral("连接被对方重置（错误码 %1）
+与 %2 建立连接后被立即断开，请确认双方 TLS 加密开关设置一致。")
+            .arg(diag.errCode).arg(endpoint);
+    }
+    return QStringLiteral("连接失败（错误码 %1）
+无法连接到 %2（%3），请检查目标是否在线以及网络配置。")
+        .arg(diag.errCode).arg(roleName, endpoint);
+}
 
 void shutdownSocketRaw(SOCKET sock)
 {
@@ -194,6 +306,7 @@ void RemoteViewer::start()
     frameDrainScheduled.store(false);
     clearSendQueue();
 
+    lastConnectDetail.clear();
     running = true;
     const QString target = targetText();
     setWindowTitle("RemoteControl — " + target);
@@ -205,10 +318,14 @@ void RemoteViewer::start()
 
     recvThread = std::thread([this, target]()
                              {
-                                 int delayMs = 500;
+                                 static constexpr int kRetryDelaysSec[] = {4, 6, 10, 15, 15};
+                                 int failCount = 0;
                                  while (running)
                                  {
-                                     postStatus("连接中 " + target);
+                                     if (failCount == 0)
+                                     {
+                                         postStatus("连接中 " + target);
+                                     }
                                      const SessionResult result = connectOnce();
                                      if (!running)
                                      {
@@ -217,7 +334,7 @@ void RemoteViewer::start()
 
                                      if (result == SessionResult::Connected)
                                      {
-                                         delayMs = 500;
+                                         failCount = 0;
                                          postStatus("已连接 " + target);
                                          readUntilDrop();
                                          controlReady.store(false);
@@ -227,7 +344,9 @@ void RemoteViewer::start()
                                          {
                                              break;
                                          }
-                                         postStatus("已断开，正在重连");
+                                         postStatus("已断开连接\n与远程桌面的连接意外中断，正在等待重新连接...");
+                                         sleepInterruptible(3000);
+                                         continue;
                                      }
                                      else if (result == SessionResult::AuthFailed)
                                      {
@@ -238,11 +357,17 @@ void RemoteViewer::start()
                                      }
                                      else
                                      {
-                                         postStatus("连接失败，正在重连");
-                                         delayMs = std::min(delayMs * 2, 8000);
+                                         if (failCount >= 5)
+                                         {
+                                             postStatus("已暂停自动重试（已尝试 5 次）");
+                                             running = false;
+                                             sendQueueCv.notify_all();
+                                             break;
+                                         }
+                                         const int waitSec = kRetryDelaysSec[std::min(failCount, 4)];
+                                         ++failCount;
+                                         sleepInterruptible(waitSec * 1000);
                                      }
-
-                                     sleepInterruptible(delayMs);
                                  }
 
                                  running = false;
@@ -463,8 +588,16 @@ RemoteViewer::SessionResult RemoteViewer::connectOnce()
         serverSock = sock;
     }
 
-    if (!SocketUtils::connectToServer(sock, host, port))
+    ClientLogStore::instance().info(QStringLiteral("Net"), QStringLiteral("尝试连接 %1:%2 (%3)").arg(QString::fromUtf8(host)).arg(port).arg(useRelay ? QStringLiteral("中继") : QStringLiteral("直连")));
+    const ConnectDiag diag = connectTcpWithDiag(sock, host, port);
+    if (!diag.ok)
     {
+        const QString detailedStatus = buildConnectErrorStatus(diag, host, port, useRelay);
+        ClientLogStore::instance().error(QStringLiteral("Net"), QStringLiteral("连接失败 %1:%2 (code=%3): %4").arg(QString::fromUtf8(host)).arg(port).arg(diag.errCode).arg(detailedStatus.section('\n', 0, 0)));
+        Log::error("connect failed (" + std::string(host) + ":" + std::to_string(port) +
+                   ", code=" + std::to_string(diag.errCode) + "): " +
+                   detailedStatus.section('\n', 0, 0).toUtf8().toStdString());
+        postStatus(detailedStatus);
         closeCurrentSocket();
         return SessionResult::ConnectFailed;
     }
@@ -487,7 +620,11 @@ RemoteViewer::SessionResult RemoteViewer::connectOnce()
         Packet candidate;
         if (!SocketUtils::recvPacket(sock, candidate) || candidate.header.cmd != CMD_RELAY_CANDIDATE || candidate.body.size() < 4)
         {
-            Log::warn("relay candidate missing");
+            Log::warn("relay candidate missing for room: " + config.room);
+            postStatus(QStringLiteral("中继房间暂无在线被控端
+已连通中继服务器，但房间「%1」当前没有等待连接的电脑。
+请确认被控端已勾选「外网中继模式」且房间名完全一致。")
+                           .arg(QString::fromStdString(config.room)));
             closeCurrentSocket();
             return SessionResult::ConnectFailed;
         }
@@ -558,9 +695,11 @@ RemoteViewer::SessionResult RemoteViewer::connectOnce()
 
     if (!AuthSession::authenticateClient(sessionSock, config.secret, crypto))
     {
+        ClientLogStore::instance().error(QStringLiteral("Auth"), QStringLiteral("共享密钥认证失败，请确认双方密钥一致"));
         closeCurrentSocket();
         return SessionResult::AuthFailed;
     }
+    ClientLogStore::instance().info(QStringLiteral("Auth"), QStringLiteral("认证通过，远程会话已建立"));
 
     if (!decoder.init())
     {

@@ -1,6 +1,7 @@
 cmake_minimum_required(VERSION 3.16)
 
-project(RemoteControl VERSION 0.2.0 LANGUAGES CXX)
+project(RemoteControl VERSION 2.2.0 LANGUAGES CXX)
+set(REMOTE_APP_VERSION "${PROJECT_VERSION}" CACHE STRING "Application version shown in UI and update checker")
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -51,7 +52,7 @@ else()
     set(REMOTE_SERVER_PLATFORM_LIBS)
 endif()
 
-find_package(Qt6 REQUIRED COMPONENTS Widgets)
+find_package(Qt6 REQUIRED COMPONENTS Widgets Network)
 
 # Windows 上 vcpkg 的 FindFFMPEG 会填 FFMPEG_LIBRARIES。
 # Linux 发行版没有这个模块，改用 pkg-config 的 libavcodec/libavutil/libswscale。
@@ -164,6 +165,13 @@ qt_add_executable(RemoteQtClient
     qt_client/share_host_dialog.cpp
     qt_client/settings_dialog.hpp
     qt_client/settings_dialog.cpp
+    qt_client/update_checker.hpp
+    qt_client/update_checker.cpp
+    qt_client/floating_ball.hpp
+    qt_client/floating_ball.cpp
+    qt_client/client_log_store.hpp
+    qt_client/log_viewer_dialog.hpp
+    qt_client/log_viewer_dialog.cpp
     qt_client/connect_page.hpp
     qt_client/connect_page.cpp
     qt_client/session_toolbar.hpp
@@ -177,12 +185,25 @@ target_include_directories(RemoteQtClient
     ${CMAKE_CURRENT_SOURCE_DIR}/common
 )
 
+target_compile_definitions(RemoteQtClient
+    PRIVATE
+    REMOTE_APP_VERSION="${REMOTE_APP_VERSION}"
+)
+
 target_link_libraries(RemoteQtClient
     PRIVATE
     Qt6::Widgets
+    Qt6::Network
     Threads::Threads
     ${REMOTE_SOCKET_LIBS}
 )
+
+if (WIN32)
+    set_target_properties(RemoteQtClient PROPERTIES WIN32_EXECUTABLE TRUE)
+    if (MSVC)
+        target_link_options(RemoteQtClient PRIVATE "/ENTRY:mainCRTStartup")
+    endif()
+endif()
 
 remote_link_ffmpeg(RemoteQtClient)
 if (OpenSSL_FOUND)

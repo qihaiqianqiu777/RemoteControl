@@ -11,8 +11,8 @@ android {
         applicationId = "com.remotecontrol.android"
         minSdk = 24
         targetSdk = 34
-        versionCode = 211
-        versionName = "2.1.1"
+        versionCode = 220
+        versionName = (project.findProperty("appVersionName") as String?) ?: "2.2.0"
     }
 
     buildTypes {

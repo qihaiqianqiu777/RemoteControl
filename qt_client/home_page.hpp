@@ -5,13 +5,13 @@
 #include "recent_store.hpp"
 
 #include <QWidget>
-#include <functional>
 
 class QLabel;
-class QTimer;
+class QLineEdit;
+class QPushButton;
 class QVBoxLayout;
 
-// 腾讯会议风格主界面：左侧 2x2 彩色圆角大功能入口，右侧实时时间/本机信息与「我的设备（无人值守一键直连）」。
+// 商业级桌面控制台主页：左侧导航栏 + 右侧「本机信息与口令复制 / 快速连接 / 我的设备」三段式工作区。
 class HomePage : public QWidget
 {
     Q_OBJECT
@@ -22,6 +22,8 @@ public:
     void reloadRecent();
     void setHostSummary(bool running, const QString &text);
     void updateReceiveDir(const QString &dir);
+    void updateSeedConfig(const AppConfig &cfg);
+    void setUpdateBadge(const QString &latestTag);
 
 signals:
     void openRemoteControlRequested();
@@ -29,22 +31,30 @@ signals:
     void openMobileDropRequested();
     void openReceiveDirRequested();
     void openSettingsRequested();
+    void openLogsRequested();
+    void checkUpdateRequested();
+    void toggleFloatingBallRequested();
     void quickConnectRecentRequested(const RecentTarget &item);
     void directConnectDeviceRequested(const SavedDevice &device);
+    void quickUriConnectRequested(const QString &uriOrAddress);
 
 private:
     void buildUi();
-    void updateClock();
-    QWidget *makeActionTile(const QString &glyph, const QString &title, const QString &subtitle,
-                            const QString &bgNormal, const QString &bgHover, const std::function<void()> &onClick);
+    void refreshLocalCredentialSummary();
+    QString buildLocalPairingUri() const;
+    static QString buildDevicePairingUri(const SavedDevice &dev);
 
+    AppConfig seedConfig;
     std::string storePath;
     QString receiveDir;
-    QLabel *clockTimeLabel = nullptr;
-    QLabel *clockDateLabel = nullptr;
-    QLabel *lanIpLabel = nullptr;
-    QLabel *hostStateLabel = nullptr;
+
+    QLabel *lanAddrValue = nullptr;
+    QLabel *secretPreviewLabel = nullptr;
+    QLabel *hostStateBadge = nullptr;
+    QPushButton *copyLocalUriBtn = nullptr;
+    QPushButton *shareHostActionBtn = nullptr;
+    QPushButton *updateNavBtn = nullptr;
+    QLineEdit *quickConnectInput = nullptr;
     QWidget *recentListBox = nullptr;
     QVBoxLayout *recentListLayout = nullptr;
-    QTimer *clockTimer = nullptr;
 };

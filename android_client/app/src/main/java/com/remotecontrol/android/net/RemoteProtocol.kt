@@ -1,5 +1,7 @@
 package com.remotecontrol.android.net
 
+import com.remotecontrol.android.AppLogger
+
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.DataInputStream
@@ -182,6 +184,7 @@ class RemoteClientSession(
 
     private fun runSession() {
         try {
+            AppLogger.i("Net", "开始 TCP 连接 ${config.host}:${config.port} (useRelay=${config.useRelay}, room=${config.room})")
             listener.onStatus("正在连接 ${config.host}:${config.port}...")
             val sock = Socket()
             sock.tcpNoDelay = true
@@ -193,6 +196,7 @@ class RemoteClientSession(
             val output = BufferedOutputStream(sock.getOutputStream(), 64 * 1024)
 
             if (config.useRelay) {
+                AppLogger.i("Relay", "TCP 已连接，进入中继房间: ${config.room}")
                 listener.onStatus("正在进入中继房间 ${config.room}...")
                 val roomBytes = config.room.toByteArray(Charsets.UTF_8)
                 val hello = ByteArray(1 + roomBytes.size + 1)
@@ -218,6 +222,7 @@ class RemoteClientSession(
             performAuthAfterChallenge(challenge, input, output)
             startLoops(input, output)
         } catch (e: Exception) {
+            AppLogger.e("Net", "会话异常中断", e)
             if (running.get()) {
                 listener.onDisconnected(e.message ?: "连接已断开")
             }
@@ -243,6 +248,7 @@ class RemoteClientSession(
             throw IOException("共享密钥认证失败，请检查密钥是否与电脑端一致")
         }
         crypto.enable(isHost = false, secret = config.secret, nonce32 = challenge.body)
+        AppLogger.i("Auth", "共享密钥认证通过，端到端加密已启用")
         listener.onStatus("已连接")
     }
 
@@ -294,6 +300,7 @@ class RemoteClientSession(
                     // 保活包，无需额外处理
                 }
                 Cmd.DISCONNECT -> {
+                    AppLogger.w("Net", "收到电脑端主动断开指令")
                     listener.onDisconnected("电脑端已断开连接")
                     return
                 }

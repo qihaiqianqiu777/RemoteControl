@@ -4,23 +4,35 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
-import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Bundle
 import android.text.InputType
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.TextUtils
+import android.text.style.AbsoluteSizeSpan
+import android.text.style.ForegroundColorSpan
 import android.view.Gravity
 import android.view.View
-import android.widget.Button
-import android.widget.CheckBox
 import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.widget.SwitchCompat
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
+import com.remotecontrol.android.ui.AtmosphereView
+import com.remotecontrol.android.ui.NativeIconKind
+import com.remotecontrol.android.ui.NativeLineIconDrawable
+import com.remotecontrol.android.ui.NativePalette
+import com.remotecontrol.android.ui.NativeTokens
+import com.remotecontrol.android.ui.NativeUi
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -37,187 +49,119 @@ data class SavedDevice(
 }
 
 class MainActivity : AppCompatActivity() {
+
+    private lateinit var palette: NativePalette
+    private lateinit var atmosphereView: AtmosphereView
+
+    private var activeTab = 0 // 0 = 设备 (Hero), 1 = 连接 (Form)
     private var useRelay = false
 
-    private lateinit var directBtn: Button
-    private lateinit var relayBtn: Button
-    private lateinit var hostLabel: TextView
+    // Tab pages
+    private lateinit var devicesScroll: ScrollView
+    private lateinit var devicesContent: LinearLayout
+    private lateinit var connectScroll: ScrollView
+    private lateinit var connectContent: LinearLayout
+
+    // Home hero & header views
+    private lateinit var brandPillLabel: TextView
+    private lateinit var heroFigureText: TextView
+    private lateinit var heroStatementText: TextView
+    private lateinit var deviceListContainer: LinearLayout
+
+    // Connect form views
+    private lateinit var segDirectBtn: TextView
+    private lateinit var segRelayBtn: TextView
+    private lateinit var hostRowTitle: TextView
     private lateinit var hostEdit: EditText
     private lateinit var portEdit: EditText
-    private lateinit var roomLabel: TextView
+    private lateinit var roomRowContainer: LinearLayout
+    private lateinit var roomDivider: View
     private lateinit var roomEdit: EditText
     private lateinit var secretEdit: EditText
     private lateinit var aliasEdit: EditText
-    private lateinit var saveDeviceCheck: CheckBox
-    private lateinit var deviceListContainer: LinearLayout
+    private lateinit var saveDeviceSwitch: SwitchCompat
+
+    // Floating tab bar views
+    private lateinit var bottomBarContainer: LinearLayout
+    private lateinit var tabDevicesBox: LinearLayout
+    private lateinit var tabDevicesIcon: ImageView
+    private lateinit var tabDevicesLabel: TextView
+    private lateinit var tabConnectBox: LinearLayout
+    private lateinit var tabConnectIcon: ImageView
+    private lateinit var tabConnectLabel: TextView
 
     private val qrScanner = registerForActivityResult(ScanContract()) { result ->
         val raw = result.contents?.trim()
         if (!raw.isNullOrEmpty()) {
+            AppLogger.i("QR", "扫码识别内容: $raw")
             handlePairingOrUrl(raw, autoConnect = true)
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        AppLogger.init(this)
+        palette = NativeTokens.palette(this)
+        NativeUi.setupEdgeToEdge(this, palette)
 
         val prefs = getSharedPreferences("rc_prefs", MODE_PRIVATE)
         useRelay = prefs.getBoolean("use_relay", false)
 
-        val scroll = ScrollView(this).apply {
-            setBackgroundColor(Color.parseColor("#0F141E"))
-            isFillViewport = true
+        val root = FrameLayout(this)
+
+        // 1. Atmosphere backdrop behind everything
+        atmosphereView = AtmosphereView(this, AtmosphereView.Mode.SCENIC)
+        root.addView(
+            atmosphereView,
+            FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
+        )
+
+        // 2. Two pages: Tab 0 (Hero Devices) & Tab 1 (Connect Form)
+        devicesScroll = buildDevicesPage()
+        connectScroll = buildConnectPage()
+        root.addView(
+            devicesScroll,
+            FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
+        )
+        root.addView(
+            connectScroll,
+            FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
+        )
+
+        // 3. Floating bottom glass capsule tab bar + detached 62dp glow scan circle
+        bottomBarContainer = buildFloatingBottomChrome()
+        val bottomLp = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.BOTTOM
+        ).apply {
+            leftMargin = NativeUi.dp(this@MainActivity, NativeTokens.Space.PAGE_HERO)
+            rightMargin = NativeUi.dp(this@MainActivity, NativeTokens.Space.PAGE_HERO)
+            bottomMargin = NativeUi.dp(this@MainActivity, 20)
+        }
+        root.addView(bottomBarContainer, bottomLp)
+
+        // Edge-to-edge safe-area insets
+        NativeUi.applySystemBarInsets(root) { topInset, bottomInset ->
+            val heroPadH = NativeUi.dp(this, NativeTokens.Space.PAGE_HERO)
+            val listPadH = NativeUi.dp(this, NativeTokens.Space.PAGE_LIST)
+            val bottomClear = bottomInset + NativeUi.dp(this, NativeTokens.Space.BOTTOM_SCROLL_CLEARANCE)
+            devicesContent.setPadding(heroPadH, topInset + NativeUi.dp(this, 10), heroPadH, bottomClear)
+            connectContent.setPadding(listPadH, topInset + NativeUi.dp(this, 10), listPadH, bottomClear)
+            (bottomBarContainer.layoutParams as FrameLayout.LayoutParams).bottomMargin =
+                bottomInset + NativeUi.dp(this, 16)
+            bottomBarContainer.requestLayout()
         }
 
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(26), dp(20), dp(28))
-        }
-        scroll.addView(root)
-
-        // 顶部品牌区
-        val title = TextView(this).apply {
-            text = "RemoteControl"
-            setTextColor(Color.parseColor("#F8FAFC"))
-            textSize = 26f
-            setTypeface(null, Typeface.BOLD)
-        }
-        val subtitle = TextView(this).apply {
-            text = "我的设备无人值守直连 · 扫码秒连 · 硬件解码"
-            setTextColor(Color.parseColor("#94A3B8"))
-            textSize = 13f
-            setPadding(0, dp(4), 0, dp(16))
-        }
-        root.addView(title)
-        root.addView(subtitle)
-
-        // 顶部快捷操作栏：扫码直连 + 粘贴口令秒连
-        val quickRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-        }
-        val scanBtn = Button(this).apply {
-            text = "📷 扫码直连 / 互传"
-            isAllCaps = false
-            setTextColor(Color.WHITE)
-            textSize = 15f
-            setTypeface(null, Typeface.BOLD)
-            background = roundedBg("#6366F1", null, 14)
-            setOnClickListener { startQrScan() }
-        }
-        val pasteBtn = Button(this).apply {
-            text = "📋 粘贴口令秒连"
-            isAllCaps = false
-            setTextColor(Color.WHITE)
-            textSize = 14f
-            setTypeface(null, Typeface.BOLD)
-            background = roundedBg("#059669", null, 14)
-            setOnClickListener { pastePairingFromClipboard() }
-        }
-        val lpLeft = LinearLayout.LayoutParams(0, dp(52), 1.15f).apply { rightMargin = dp(10) }
-        val lpRight = LinearLayout.LayoutParams(0, dp(52), 1f)
-        quickRow.addView(scanBtn, lpLeft)
-        quickRow.addView(pasteBtn, lpRight)
-        root.addView(quickRow, marginParams(bottom = 14))
-
-        // 「我的设备」无人值守直连卡片
-        val devicesCard = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = roundedBg("#181F2C", "#2D384D", 16)
-            setPadding(dp(16), dp(14), dp(16), dp(14))
-        }
-        val devTitle = TextView(this).apply {
-            text = "我的设备（点一下直接连，无需对方同意）"
-            setTextColor(Color.parseColor("#F8FAFC"))
-            textSize = 14.5f
-            setTypeface(null, Typeface.BOLD)
-        }
-        devicesCard.addView(devTitle, marginParams(bottom = 10))
-        deviceListContainer = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-        }
-        devicesCard.addView(deviceListContainer)
-        root.addView(devicesCard, marginParams(bottom = 16))
-
-        // 新建/手动连接表单卡片
-        val card = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = roundedBg("#181F2C", "#2D384D", 16)
-            setPadding(dp(18), dp(18), dp(18), dp(18))
-        }
-
-        val segBar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            background = roundedBg("#101622", "#263147", 12)
-            setPadding(dp(4), dp(4), dp(4), dp(4))
-        }
-        directBtn = Button(this).apply {
-            text = "局域网 / 直连"
-            isAllCaps = false
-            textSize = 14f
-            setOnClickListener { setMode(false) }
-        }
-        relayBtn = Button(this).apply {
-            text = "跨网中继"
-            isAllCaps = false
-            textSize = 14f
-            setOnClickListener { setMode(true) }
-        }
-        segBar.addView(directBtn, LinearLayout.LayoutParams(0, dp(42), 1f))
-        segBar.addView(relayBtn, LinearLayout.LayoutParams(0, dp(42), 1f))
-        card.addView(segBar, marginParams(bottom = 14))
-
-        hostLabel = fieldLabel("电脑 IP / 域名")
-        hostEdit = styledInput(prefs.getString("host", "192.168.1.100") ?: "", "例如 192.168.1.100")
-        card.addView(hostLabel)
-        card.addView(hostEdit, marginParams(top = 6, bottom = 10))
-
-        val portLabel = fieldLabel("端口")
-        portEdit = styledInput(prefs.getString("port", "9999") ?: "9999", "默认 9999").apply {
-            inputType = InputType.TYPE_CLASS_NUMBER
-        }
-        card.addView(portLabel)
-        card.addView(portEdit, marginParams(top = 6, bottom = 10))
-
-        roomLabel = fieldLabel("中继房间名")
-        roomEdit = styledInput(prefs.getString("room", "") ?: "", "与被控端 --room 一致")
-        card.addView(roomLabel)
-        card.addView(roomEdit, marginParams(top = 6, bottom = 10))
-
-        val secretLabel = fieldLabel("远程安全密码 / 共享密钥")
-        secretEdit = styledInput("", "与电脑端固定安全密码一致").apply {
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-        }
-        card.addView(secretLabel)
-        card.addView(secretEdit, marginParams(top = 6, bottom = 10))
-
-        val aliasLabel = fieldLabel("设备备注（可选）")
-        aliasEdit = styledInput("", "例如：家里台式机 / 公司电脑")
-        card.addView(aliasLabel)
-        card.addView(aliasEdit, marginParams(top = 6, bottom = 10))
-
-        saveDeviceCheck = CheckBox(this).apply {
-            text = "保存到「我的设备」（记住远程密码，下次免同意直连）"
-            isChecked = true
-            setTextColor(Color.parseColor("#CBD5E1"))
-            textSize = 13f
-        }
-        card.addView(saveDeviceCheck, marginParams(bottom = 14))
-
-        val connectBtn = Button(this).apply {
-            text = "连接电脑桌面"
-            isAllCaps = false
-            setTextColor(Color.WHITE)
-            textSize = 16f
-            setTypeface(null, Typeface.BOLD)
-            background = roundedBg("#2563EB", null, 12)
-            setOnClickListener { launchFromForm() }
-        }
-        card.addView(connectBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(50)))
-        root.addView(card, marginParams(bottom = 16))
-
-        setContentView(scroll)
+        setContentView(root)
         setMode(useRelay)
+        switchTab(0)
         renderSavedDevices()
+
+        // Silent background update check
+        UpdateChecker.check(this, silent = true) { info ->
+            applyUpdateBadge(info.tagName)
+        }
     }
 
     override fun onResume() {
@@ -225,6 +169,502 @@ class MainActivity : AppCompatActivity() {
         renderSavedDevices()
     }
 
+    // -------------------------------------------------------------------------
+    // Tab 0: Hero Screen ("设备") — Scenic Backdrop
+    // -------------------------------------------------------------------------
+    private fun buildDevicesPage(): ScrollView {
+        val scroll = ScrollView(this).apply {
+            isFillViewport = true
+            isVerticalScrollBarEnabled = false
+        }
+        devicesContent = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        scroll.addView(devicesContent)
+
+        // Floating top toolbar: left glass pill (brand / update status), right glass circle (check update)
+        val topRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val (pill, pillLabel) = NativeUi.createToolbarPill(this, palette, "RemoteControl", NativeIconKind.SPARK) {
+            onUpdateActionClicked()
+        }
+        brandPillLabel = pillLabel
+        val updateCircle = NativeUi.createToolbarCircle(
+            this,
+            palette,
+            NativeIconKind.REFRESH,
+            "检查更新"
+        ) {
+            onUpdateActionClicked()
+        }
+        topRow.addView(pill)
+        topRow.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+        topRow.addView(updateCircle)
+        devicesContent.addView(topRow, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply {
+            bottomMargin = NativeUi.dp(this@MainActivity, 26)
+        })
+
+        // Hero block directly on scenic atmosphere (no panel wrapper!)
+        val eyebrow = TextView(this).apply {
+            text = "无人值守设备"
+            setTextColor(palette.ink2)
+            textSize = NativeTokens.Type.EYEBROW
+            typeface = NativeTokens.Type.semibold
+        }
+        heroFigureText = TextView(this).apply {
+            setTextColor(palette.ink)
+            typeface = NativeTokens.Type.medium
+            includeFontPadding = false
+            setLineSpacing(0f, 1.04f)
+        }
+        heroStatementText = TextView(this).apply {
+            setTextColor(palette.ink)
+            textSize = NativeTokens.Type.STATEMENT
+            typeface = NativeTokens.Type.semibold
+        }
+        val curVer = UpdateChecker.currentVersion(this)
+        val heroNote = TextView(this).apply {
+            text = "当前版本 v$curVer · 硬件解码与端到端加密"
+            setTextColor(palette.ink2)
+            textSize = NativeTokens.Type.SUBLINE
+            typeface = NativeTokens.Type.regular
+            fontFeatureSettings = "tnum"
+        }
+
+        devicesContent.addView(eyebrow)
+        devicesContent.addView(heroFigureText, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply {
+            topMargin = NativeUi.dp(this@MainActivity, 2)
+        })
+        devicesContent.addView(heroStatementText, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply {
+            topMargin = NativeUi.dp(this@MainActivity, 6)
+        })
+        devicesContent.addView(heroNote, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply {
+            topMargin = NativeUi.dp(this@MainActivity, 3)
+            bottomMargin = NativeUi.dp(this@MainActivity, 28)
+        })
+
+        // Quick Actions row (3 equal 24dp glass tiles; at most 1 amber glyph)
+        val quickRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        val tileScan = NativeUi.createQuickActionTile(this, palette, NativeIconKind.QR_SCAN, "扫码直连", amberIcon = true) {
+            startQrScan()
+        }
+        val tilePaste = NativeUi.createQuickActionTile(this, palette, NativeIconKind.CLIPBOARD, "粘贴口令") {
+            pastePairingFromClipboard()
+        }
+        val tileLogs = NativeUi.createQuickActionTile(this, palette, NativeIconKind.LOG, "运行日志") {
+            startActivity(Intent(this, LogViewerActivity::class.java))
+        }
+        val gap = NativeUi.dp(this, NativeTokens.Space.PANEL_GAP_TIGHT)
+        quickRow.addView(tileScan, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = gap })
+        quickRow.addView(tilePaste, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = gap })
+        quickRow.addView(tileLogs, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        devicesContent.addView(quickRow, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply {
+            bottomMargin = NativeUi.dp(this@MainActivity, 20)
+        })
+
+        // Saved devices list section
+        devicesContent.addView(NativeUi.createSectionLabel(this, palette, "我的设备"))
+        val devicesPanel = NativeUi.createGlassPanel(this, palette, NativeTokens.Radius.PANEL)
+        devicesPanel.setPadding(0, NativeUi.dp(this, 4), 0, NativeUi.dp(this, 4))
+        deviceListContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        devicesPanel.addView(deviceListContainer)
+        devicesContent.addView(devicesPanel)
+
+        return scroll
+    }
+
+    // -------------------------------------------------------------------------
+    // Tab 1: Form Screen ("连接") — Quiet Backdrop
+    // -------------------------------------------------------------------------
+    private fun buildConnectPage(): ScrollView {
+        val prefs = getSharedPreferences("rc_prefs", MODE_PRIVATE)
+        val scroll = ScrollView(this).apply {
+            isFillViewport = true
+            isVerticalScrollBarEnabled = false
+        }
+        connectContent = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        scroll.addView(connectContent)
+
+        // Top toolbar circle (right aligned)
+        val topRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        topRow.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+        val pasteCircle = NativeUi.createToolbarCircle(this, palette, NativeIconKind.CLIPBOARD, "粘贴口令") {
+            pastePairingFromClipboard()
+        }
+        topRow.addView(pasteCircle)
+        connectContent.addView(topRow, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply {
+            bottomMargin = NativeUi.dp(this@MainActivity, 8)
+        })
+
+        // 34sp bold large title
+        val largeTitle = TextView(this).apply {
+            text = "连接电脑"
+            setTextColor(palette.ink)
+            textSize = NativeTokens.Type.LARGE_TITLE
+            typeface = NativeTokens.Type.bold
+        }
+        connectContent.addView(largeTitle, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply {
+            bottomMargin = NativeUi.dp(this@MainActivity, 14)
+        })
+
+        // Native Segmented Control (well track + white raised capsule)
+        val segTrack = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            background = GradientDrawable().apply {
+                setColor(palette.well)
+                cornerRadius = NativeUi.dpF(this@MainActivity, 999f)
+            }
+            val p = NativeUi.dp(this@MainActivity, 3)
+            setPadding(p, p, p, p)
+        }
+        segDirectBtn = TextView(this).apply {
+            text = "局域网直连"
+            gravity = Gravity.CENTER
+            textSize = NativeTokens.Type.SEGMENT
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { setMode(false) }
+        }
+        segRelayBtn = TextView(this).apply {
+            text = "跨网中继"
+            gravity = Gravity.CENTER
+            textSize = NativeTokens.Type.SEGMENT
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { setMode(true) }
+        }
+        val segH = NativeUi.dp(this, NativeTokens.Space.SEGMENT_HEIGHT)
+        segTrack.addView(segDirectBtn, LinearLayout.LayoutParams(0, segH, 1f))
+        segTrack.addView(segRelayBtn, LinearLayout.LayoutParams(0, segH, 1f))
+        connectContent.addView(segTrack, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply {
+            bottomMargin = NativeUi.dp(this@MainActivity, 16)
+        })
+
+        // Native glass list panel for form fields (no boxed inputs — rows with 0.5dp hairlines)
+        val formPanel = NativeUi.createGlassPanel(this, palette, NativeTokens.Radius.PANEL)
+        formPanel.setPadding(0, NativeUi.dp(this, 4), 0, NativeUi.dp(this, 4))
+
+        val (hostRow, hostTitleView, hostInput) = createFormRow(
+            title = "电脑地址",
+            initial = prefs.getString("host", "192.168.1.100") ?: "",
+            hintText = "例如 192.168.1.100",
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+        )
+        hostRowTitle = hostTitleView
+        hostEdit = hostInput
+        formPanel.addView(hostRow)
+        formPanel.addView(NativeUi.createHairline(this, palette, insetStartDp = NativeTokens.Space.PANEL_PAD_H))
+
+        val (portRow, _, portInput) = createFormRow(
+            title = "端口",
+            initial = prefs.getString("port", "9999") ?: "9999",
+            hintText = "默认 9999",
+            inputType = InputType.TYPE_CLASS_NUMBER,
+            tabular = true
+        )
+        portEdit = portInput
+        formPanel.addView(portRow)
+
+        roomDivider = NativeUi.createHairline(this, palette, insetStartDp = NativeTokens.Space.PANEL_PAD_H)
+        formPanel.addView(roomDivider)
+
+        val (roomRow, _, roomInput) = createFormRow(
+            title = "中继房间",
+            initial = prefs.getString("room", "") ?: "",
+            hintText = "与被控端房间名一致",
+            inputType = InputType.TYPE_CLASS_TEXT
+        )
+        roomRowContainer = roomRow
+        roomEdit = roomInput
+        formPanel.addView(roomRowContainer)
+        formPanel.addView(NativeUi.createHairline(this, palette, insetStartDp = NativeTokens.Space.PANEL_PAD_H))
+
+        val (secretRow, _, secretInput) = createFormRow(
+            title = "安全密码",
+            initial = "",
+            hintText = "电脑端固定密码",
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        )
+        secretEdit = secretInput
+        formPanel.addView(secretRow)
+        formPanel.addView(NativeUi.createHairline(this, palette, insetStartDp = NativeTokens.Space.PANEL_PAD_H))
+
+        val (aliasRow, _, aliasInput) = createFormRow(
+            title = "设备备注",
+            initial = "",
+            hintText = "选填，如家里台式机",
+            inputType = InputType.TYPE_CLASS_TEXT
+        )
+        aliasEdit = aliasInput
+        formPanel.addView(aliasRow)
+        formPanel.addView(NativeUi.createHairline(this, palette, insetStartDp = NativeTokens.Space.PANEL_PAD_H))
+
+        // Save device toggle row
+        val toggleRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = NativeUi.dp(this@MainActivity, NativeTokens.Space.ROW_TWO_LINE)
+            setPadding(
+                NativeUi.dp(this@MainActivity, NativeTokens.Space.PANEL_PAD_H),
+                NativeUi.dp(this@MainActivity, 10),
+                NativeUi.dp(this@MainActivity, NativeTokens.Space.PANEL_PAD_H),
+                NativeUi.dp(this@MainActivity, 10)
+            )
+        }
+        val toggleTextCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val toggleTitle = TextView(this).apply {
+            text = "保存到我的设备"
+            setTextColor(palette.ink)
+            textSize = NativeTokens.Type.ROW_TITLE
+            typeface = NativeTokens.Type.regular
+        }
+        val toggleSub = TextView(this).apply {
+            text = "记住安全密码，下次点一下免同意直连"
+            setTextColor(palette.ink2)
+            textSize = 13.5f
+        }
+        toggleTextCol.addView(toggleTitle)
+        toggleTextCol.addView(toggleSub)
+
+        saveDeviceSwitch = SwitchCompat(this).apply {
+            isChecked = true
+        }
+        toggleRow.addView(toggleTextCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        toggleRow.addView(saveDeviceSwitch)
+        formPanel.addView(toggleRow)
+
+        connectContent.addView(formPanel, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply {
+            bottomMargin = NativeUi.dp(this@MainActivity, 20)
+        })
+
+        // Primary glow capsule button (the ONE glow button on this screen)
+        val connectBtn = NativeUi.createPrimaryCapsuleButton(
+            this,
+            palette,
+            "连接电脑桌面",
+            NativeIconKind.MONITOR
+        ) {
+            launchFromForm()
+        }
+        connectContent.addView(connectBtn, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            NativeUi.dp(this, NativeTokens.Space.PRIMARY_BUTTON_HEIGHT)
+        ))
+
+        return scroll
+    }
+
+    private fun createFormRow(
+        title: String,
+        initial: String,
+        hintText: String,
+        inputType: Int,
+        tabular: Boolean = false
+    ): Triple<LinearLayout, TextView, EditText> {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = NativeUi.dp(this@MainActivity, NativeTokens.Space.ROW)
+            setPadding(
+                NativeUi.dp(this@MainActivity, NativeTokens.Space.PANEL_PAD_H),
+                NativeUi.dp(this@MainActivity, 6),
+                NativeUi.dp(this@MainActivity, NativeTokens.Space.PANEL_PAD_H),
+                NativeUi.dp(this@MainActivity, 6)
+            )
+        }
+        val titleTv = TextView(this).apply {
+            text = title
+            setTextColor(palette.ink)
+            textSize = NativeTokens.Type.ROW_TITLE
+            typeface = NativeTokens.Type.regular
+        }
+        val edit = EditText(this).apply {
+            setText(initial)
+            hint = hintText
+            setTextColor(palette.ink)
+            setHintTextColor(palette.ink3)
+            textSize = NativeTokens.Type.ROW_TITLE
+            typeface = NativeTokens.Type.regular
+            gravity = Gravity.END or Gravity.CENTER_VERTICAL
+            background = null
+            isSingleLine = true
+            this.inputType = inputType
+            if (tabular) fontFeatureSettings = "tnum"
+        }
+        row.addView(titleTv, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply {
+            rightMargin = NativeUi.dp(this@MainActivity, 14)
+        })
+        row.addView(edit, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        return Triple(row, titleTv, edit)
+    }
+
+    // -------------------------------------------------------------------------
+    // Floating Glass Capsule Tab Bar + Detached 62dp Glow QR Circle
+    // -------------------------------------------------------------------------
+    private fun buildFloatingBottomChrome(): LinearLayout {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
+        val barH = NativeUi.dp(this, NativeTokens.Space.TAB_BAR_HEIGHT)
+        val capsule = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = NativeUi.glassDrawable(this@MainActivity, palette, NativeTokens.Radius.FULL)
+            NativeUi.applyGlassElevation(this, this@MainActivity, palette, 12f)
+            val pad = NativeUi.dp(this@MainActivity, 4)
+            setPadding(pad, pad, pad, pad)
+        }
+
+        val (box0, icon0, lbl0) = createTabItem("设备", NativeIconKind.MONITOR) { switchTab(0) }
+        val (box1, icon1, lbl1) = createTabItem("连接", NativeIconKind.LINK) { switchTab(1) }
+        tabDevicesBox = box0; tabDevicesIcon = icon0; tabDevicesLabel = lbl0
+        tabConnectBox = box1; tabConnectIcon = icon1; tabConnectLabel = lbl1
+
+        capsule.addView(tabDevicesBox, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
+        capsule.addView(tabConnectBox, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
+
+        // Detached 62dp QR Scan circle (filled with glow #F2C97A, ink glyph)
+        val scanCircle = FrameLayout(this).apply {
+            background = GradientDrawable().apply {
+                setColor(palette.glow)
+                cornerRadius = NativeUi.dpF(this@MainActivity, 999f)
+                setStroke(NativeUi.dp(this@MainActivity, 1).coerceAtLeast(1), palette.rimTop)
+            }
+            NativeUi.applyGlassElevation(this, this@MainActivity, palette, 10f)
+            contentDescription = "扫码连接或手机互传"
+            isClickable = true
+            isFocusable = true
+            val iv = ImageView(this@MainActivity).apply {
+                setImageDrawable(NativeLineIconDrawable(this@MainActivity, NativeIconKind.QR_SCAN, palette.primaryLabel, sizeDp = 24))
+            }
+            addView(iv, FrameLayout.LayoutParams(NativeUi.dp(this@MainActivity, 24), NativeUi.dp(this@MainActivity, 24), Gravity.CENTER))
+            NativeUi.applyPressFeedback(this)
+            setOnClickListener { startQrScan() }
+        }
+
+        row.addView(capsule, LinearLayout.LayoutParams(0, barH, 1f).apply {
+            rightMargin = NativeUi.dp(this@MainActivity, 12)
+        })
+        row.addView(scanCircle, LinearLayout.LayoutParams(barH, barH))
+        return row
+    }
+
+    private fun createTabItem(
+        label: String,
+        icon: NativeIconKind,
+        onClick: () -> Unit
+    ): Triple<LinearLayout, ImageView, TextView> {
+        val iv = ImageView(this)
+        val tv = TextView(this).apply {
+            text = label
+            textSize = NativeTokens.Type.TAB_LABEL
+            typeface = NativeTokens.Type.semibold
+            gravity = Gravity.CENTER
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            isClickable = true
+            isFocusable = true
+            addView(iv, LinearLayout.LayoutParams(NativeUi.dp(this@MainActivity, 22), NativeUi.dp(this@MainActivity, 22)).apply {
+                bottomMargin = NativeUi.dp(this@MainActivity, 2)
+            })
+            addView(tv)
+            NativeUi.applyPressFeedback(this)
+            setOnClickListener { onClick() }
+        }
+        return Triple(box, iv, tv)
+    }
+
+    private fun switchTab(index: Int) {
+        activeTab = index
+        devicesScroll.visibility = if (index == 0) View.VISIBLE else View.GONE
+        connectScroll.visibility = if (index == 1) View.VISIBLE else View.GONE
+        atmosphereView.mode = if (index == 0) AtmosphereView.Mode.SCENIC else AtmosphereView.Mode.QUIET
+
+        val selectedBg = GradientDrawable().apply {
+            setColor(palette.well)
+            cornerRadius = NativeUi.dpF(this@MainActivity, 999f)
+        }
+
+        tabDevicesBox.background = if (index == 0) selectedBg else null
+        tabDevicesIcon.setImageDrawable(
+            NativeLineIconDrawable(this, NativeIconKind.MONITOR, if (index == 0) palette.tint else palette.ink, sizeDp = 22)
+        )
+        tabDevicesLabel.setTextColor(if (index == 0) palette.tint else palette.ink)
+
+        tabConnectBox.background = if (index == 1) selectedBg else null
+        tabConnectIcon.setImageDrawable(
+            NativeLineIconDrawable(this, NativeIconKind.LINK, if (index == 1) palette.tint else palette.ink, sizeDp = 22)
+        )
+        tabConnectLabel.setTextColor(if (index == 1) palette.tint else palette.ink)
+    }
+
+    // -------------------------------------------------------------------------
+    // Update checker trigger
+    // -------------------------------------------------------------------------
+    private fun onUpdateActionClicked() {
+        val cached = UpdateChecker.getCachedUpdate()
+        if (cached != null) {
+            UpdateChecker.showUpdateDialog(this, cached)
+        } else {
+            UpdateChecker.check(this, silent = false) { info ->
+                applyUpdateBadge(info.tagName)
+            }
+        }
+    }
+
+    private fun applyUpdateBadge(latestTag: String) {
+        brandPillLabel.text = "新版本 $latestTag"
+        brandPillLabel.setTextColor(palette.tint)
+    }
+
+    // -------------------------------------------------------------------------
+    // Saved Devices Persistence & Native Rendering
+    // -------------------------------------------------------------------------
     private fun loadSavedDevices(): MutableList<SavedDevice> {
         val raw = getSharedPreferences("rc_prefs", MODE_PRIVATE).getString("saved_devices_json", "[]") ?: "[]"
         val list = mutableListOf<SavedDevice>()
@@ -282,83 +722,214 @@ class MainActivity : AppCompatActivity() {
         renderSavedDevices()
     }
 
+    private fun updateHeroFigure(count: Int) {
+        val digits = count.toString()
+        val unit = " 台"
+        val sb = SpannableStringBuilder(digits + unit)
+        sb.setSpan(
+            AbsoluteSizeSpan(NativeTokens.Type.HERO_FIGURE.toInt(), true),
+            0, digits.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+        )
+        sb.setSpan(
+            ForegroundColorSpan(palette.ink),
+            0, digits.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+        )
+        sb.setSpan(
+            AbsoluteSizeSpan(NativeTokens.Type.HERO_UNIT.toInt(), true),
+            digits.length, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+        )
+        sb.setSpan(
+            ForegroundColorSpan(palette.ink2),
+            digits.length, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+        )
+        heroFigureText.text = sb
+        heroStatementText.text = if (count > 0) {
+            "点一下下方设备即可免同意直连"
+        } else {
+            "扫码配对电脑，或点击下方手动连接"
+        }
+    }
+
     private fun renderSavedDevices() {
         deviceListContainer.removeAllViews()
         val devices = loadSavedDevices()
+        updateHeroFigure(devices.size)
+
         if (devices.isEmpty()) {
             val empty = TextView(this).apply {
-                text = "暂无已保存设备。扫码或首次手动连接并勾选「保存到我的设备」后，以后在外面点一下就能直接连回家里电脑。"
-                setTextColor(Color.parseColor("#64748B"))
-                textSize = 12.5f
-                setLineSpacing(dp(3).toFloat(), 1f)
+                text = "暂无已保存设备。扫描电脑「共享本机」二维码，或首次手动连接并开启「保存到我的设备」后，以后点一下就能直接连回家里电脑。"
+                setTextColor(palette.ink2)
+                textSize = NativeTokens.Type.SUBLINE
+                setLineSpacing(NativeUi.dp(this@MainActivity, 4).toFloat(), 1f)
+                setPadding(
+                    NativeUi.dp(this@MainActivity, NativeTokens.Space.PANEL_PAD_H),
+                    NativeUi.dp(this@MainActivity, 18),
+                    NativeUi.dp(this@MainActivity, NativeTokens.Space.PANEL_PAD_H),
+                    NativeUi.dp(this@MainActivity, 18)
+                )
             }
             deviceListContainer.addView(empty)
             return
         }
 
-        for (dev in devices) {
+        devices.forEachIndexed { idx, dev ->
+            val isCurrent = (idx == 0) // At most ONE amber current row per list (DESIGN.md)
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                background = roundedBg("#101622", "#263147", 12)
-                setPadding(dp(12), dp(10), dp(8), dp(10))
+                minimumHeight = NativeUi.dp(this@MainActivity, NativeTokens.Space.ROW_TWO_LINE)
+                setPadding(
+                    NativeUi.dp(this@MainActivity, NativeTokens.Space.PANEL_PAD_H),
+                    NativeUi.dp(this@MainActivity, 10),
+                    NativeUi.dp(this@MainActivity, NativeTokens.Space.PANEL_PAD_H),
+                    NativeUi.dp(this@MainActivity, 10)
+                )
+                isClickable = true
+                isFocusable = true
+                NativeUi.applyPressFeedback(this)
+                setOnClickListener { openSession(dev) }
+                setOnLongClickListener {
+                    confirmRemoveDevice(dev)
+                    true
+                }
+            }
+
+            // Bare 18dp line icon in 30dp column (no colored icon box!)
+            val iconKind = if (dev.useRelay) NativeIconKind.RELAY else NativeIconKind.MONITOR
+            val iconBox = FrameLayout(this).apply {
+                layoutParams = LinearLayout.LayoutParams(NativeUi.dp(this@MainActivity, 30), NativeUi.dp(this@MainActivity, 30)).apply {
+                    rightMargin = NativeUi.dp(this@MainActivity, 12)
+                }
+                val iv = ImageView(this@MainActivity).apply {
+                    setImageDrawable(
+                        NativeLineIconDrawable(
+                            this@MainActivity,
+                            iconKind,
+                            if (isCurrent) palette.tint else palette.ink2,
+                            sizeDp = 18
+                        )
+                    )
+                }
+                addView(iv, FrameLayout.LayoutParams(NativeUi.dp(this@MainActivity, 18), NativeUi.dp(this@MainActivity, 18), Gravity.CENTER))
             }
 
             val infoCol = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
-                setOnClickListener { openSession(dev) }
             }
             val nameTxt = TextView(this).apply {
                 text = dev.displayTitle()
-                setTextColor(Color.parseColor("#F8FAFC"))
-                textSize = 14.5f
-                setTypeface(null, Typeface.BOLD)
+                setTextColor(palette.ink)
+                textSize = NativeTokens.Type.ROW_TITLE
+                typeface = if (isCurrent) NativeTokens.Type.semibold else NativeTokens.Type.regular
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
             }
             val addrTxt = TextView(this).apply {
-                val tag = if (dev.useRelay) "中继 · ${dev.host}:${dev.port} / ${dev.room}" else "直连 · ${dev.host}:${dev.port}"
-                text = "$tag · 无人值守"
-                setTextColor(Color.parseColor("#34D399"))
-                textSize = 11.5f
+                text = if (dev.useRelay) "中继 · ${dev.host}:${dev.port} / ${dev.room}" else "直连 · ${dev.host}:${dev.port}"
+                setTextColor(if (isCurrent) palette.tint else palette.ink2)
+                textSize = 14f
+                fontFeatureSettings = "tnum"
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
             }
             infoCol.addView(nameTxt)
             infoCol.addView(addrTxt)
 
-            val goBtn = Button(this).apply {
+            val trailVal = TextView(this).apply {
                 text = "直连"
-                isAllCaps = false
-                setTextColor(Color.WHITE)
-                textSize = 12.5f
-                minimumHeight = 0
-                minHeight = 0
-                minimumWidth = 0
-                minWidth = 0
-                setPadding(dp(12), dp(6), dp(12), dp(6))
-                background = roundedBg("#2563EB", null, 8)
-                setOnClickListener { openSession(dev) }
+                setTextColor(if (isCurrent) palette.ink else palette.ink2)
+                textSize = NativeTokens.Type.SUBLINE
+                typeface = if (isCurrent) NativeTokens.Type.semibold else NativeTokens.Type.regular
             }
 
-            val delBtn = Button(this).apply {
-                text = "×"
-                setTextColor(Color.parseColor("#94A3B8"))
-                textSize = 16f
-                minimumHeight = 0
-                minHeight = 0
-                minimumWidth = 0
-                minWidth = 0
-                setPadding(dp(8), dp(4), dp(8), dp(4))
-                background = null
-                setOnClickListener { removeDevice(dev.uniqueKey()) }
+            val chevron = ImageView(this).apply {
+                setImageDrawable(NativeLineIconDrawable(this@MainActivity, NativeIconKind.CHEVRON, palette.ink3, sizeDp = 14))
             }
 
+            val delBtn = FrameLayout(this).apply {
+                contentDescription = "删除设备"
+                isClickable = true
+                isFocusable = true
+                val iv = ImageView(this@MainActivity).apply {
+                    setImageDrawable(NativeLineIconDrawable(this@MainActivity, NativeIconKind.CLOSE, palette.ink3, sizeDp = 14))
+                }
+                addView(iv, FrameLayout.LayoutParams(NativeUi.dp(this@MainActivity, 14), NativeUi.dp(this@MainActivity, 14), Gravity.CENTER))
+                setOnClickListener { confirmRemoveDevice(dev) }
+            }
+
+            row.addView(iconBox)
             row.addView(infoCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-            row.addView(goBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                leftMargin = dp(8)
+            row.addView(trailVal, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                leftMargin = NativeUi.dp(this@MainActivity, 8)
+                rightMargin = NativeUi.dp(this@MainActivity, 4)
             })
-            row.addView(delBtn)
-            deviceListContainer.addView(row, marginParams(bottom = 8))
+            row.addView(chevron, LinearLayout.LayoutParams(NativeUi.dp(this, 14), NativeUi.dp(this, 14)).apply {
+                rightMargin = NativeUi.dp(this@MainActivity, 4)
+            })
+            row.addView(delBtn, LinearLayout.LayoutParams(NativeUi.dp(this, 32), NativeUi.dp(this, 32)))
+
+            deviceListContainer.addView(row)
+            if (idx < devices.lastIndex) {
+                deviceListContainer.addView(NativeUi.createHairline(this, palette))
+            }
         }
     }
 
+    private fun renameDevice(key: String, newAlias: String) {
+        val list = loadSavedDevices()
+        val idx = list.indexOfFirst { it.uniqueKey() == key }
+        if (idx >= 0) {
+            list[idx] = list[idx].copy(alias = newAlias.trim())
+            saveDevices(list)
+            renderSavedDevices()
+        }
+    }
+
+    private fun buildDevicePairingUri(dev: SavedDevice): String {
+        val builder = Uri.Builder()
+            .scheme("rc")
+            .authority("connect")
+            .appendQueryParameter("h", dev.host)
+            .appendQueryParameter("p", dev.port.toString())
+        if (dev.useRelay) {
+            builder.appendQueryParameter("r", "1")
+            if (dev.room.isNotBlank()) builder.appendQueryParameter("room", dev.room)
+        }
+        if (dev.secret.isNotBlank()) {
+            builder.appendQueryParameter("s", dev.secret)
+        }
+        return builder.build().toString()
+    }
+
+    private fun confirmRemoveDevice(dev: SavedDevice) {
+        val input = EditText(this).apply {
+            setText(dev.alias)
+            hint = "例如：家里台式机 / 公司电脑"
+            isSingleLine = true
+            setPadding(NativeUi.dp(this@MainActivity, 18), NativeUi.dp(this@MainActivity, 12), NativeUi.dp(this@MainActivity, 18), NativeUi.dp(this@MainActivity, 12))
+        }
+        AlertDialog.Builder(this)
+            .setTitle("管理设备：${dev.displayTitle()}")
+            .setMessage("可修改备注名称、复制连接口令发给其他设备，或移除该设备：")
+            .setView(input)
+            .setPositiveButton("保存名称") { _, _ ->
+                renameDevice(dev.uniqueKey(), input.text.toString())
+            }
+            .setNeutralButton("复制口令") { _, _ ->
+                val uri = buildDevicePairingUri(dev)
+                val cb = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                cb?.setPrimaryClip(android.content.ClipData.newPlainText("RemoteControl", uri))
+                Toast.makeText(this, "已复制连接口令，可发给电脑或手机粘贴直连", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("移除设备") { _, _ ->
+                removeDevice(dev.uniqueKey())
+            }
+            .show()
+    }
+
+    // -------------------------------------------------------------------------
+    // QR Scan & Pairing / Native MobileDrop Routing
+    // -------------------------------------------------------------------------
     private fun startQrScan() {
         val options = ScanOptions().apply {
             setDesiredBarcodeFormats(ScanOptions.QR_CODE)
@@ -380,11 +951,23 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun handlePairingOrUrl(raw: String, autoConnect: Boolean) {
+        // 1. Desktop "手机互传" QR code (http://<ip>:<port>/?t=<token>) -> open NATIVE MobileDropActivity!
         if (raw.startsWith("http://", ignoreCase = true) || raw.startsWith("https://", ignoreCase = true)) {
-            Toast.makeText(this, "正在打开局域网文件互传页...", Toast.LENGTH_SHORT).show()
-            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(raw)))
+            val uri = Uri.parse(raw)
+            val token = uri.getQueryParameter("t").orEmpty()
+            if (token.isNotEmpty()) {
+                val intent = Intent(this, MobileDropActivity::class.java).apply {
+                    putExtra("drop_url", raw)
+                }
+                startActivity(intent)
+                return
+            }
+            // Non-RemoteControl web URL fallback
+            startActivity(Intent(Intent.ACTION_VIEW, uri))
             return
         }
+
+        // 2. Desktop "共享本机" remote control QR code (rc://connect?...) -> connect natively inside App!
         if (raw.startsWith("rc://", ignoreCase = true)) {
             val uri = Uri.parse(raw)
             val host = uri.getQueryParameter("h")?.trim().orEmpty()
@@ -405,23 +988,35 @@ class MainActivity : AppCompatActivity() {
             if (autoConnect && secret.isNotEmpty()) {
                 launchFromForm()
             } else {
-                Toast.makeText(this, "已填入连接信息，请补充密码后连接", Toast.LENGTH_SHORT).show()
+                switchTab(1)
+                Toast.makeText(this, "已填入连接信息，请补充安全密码后连接", Toast.LENGTH_SHORT).show()
             }
             return
         }
+
         Toast.makeText(this, "未识别的二维码或口令：$raw", Toast.LENGTH_SHORT).show()
     }
 
     private fun setMode(relay: Boolean) {
         useRelay = relay
-        directBtn.background = roundedBg(if (!relay) "#2563EB" else "#00000000", null, 9)
-        directBtn.setTextColor(Color.parseColor(if (!relay) "#FFFFFF" else "#94A3B8"))
-        relayBtn.background = roundedBg(if (relay) "#2563EB" else "#00000000", null, 9)
-        relayBtn.setTextColor(Color.parseColor(if (relay) "#FFFFFF" else "#94A3B8"))
+        val activeBg = GradientDrawable().apply {
+            setColor(palette.segmentSelected)
+            cornerRadius = NativeUi.dpF(this@MainActivity, 999f)
+        }
 
-        hostLabel.text = if (relay) "中继服务器地址" else "电脑 IP / 域名"
-        roomLabel.visibility = if (relay) View.VISIBLE else View.GONE
-        roomEdit.visibility = if (relay) View.VISIBLE else View.GONE
+        segDirectBtn.background = if (!relay) activeBg else null
+        segDirectBtn.setTextColor(palette.ink)
+        segDirectBtn.typeface = if (!relay) NativeTokens.Type.semibold else NativeTokens.Type.medium
+        segDirectBtn.elevation = if (!relay && !palette.isDark) NativeUi.dpF(this, 2f) else 0f
+
+        segRelayBtn.background = if (relay) activeBg else null
+        segRelayBtn.setTextColor(palette.ink)
+        segRelayBtn.typeface = if (relay) NativeTokens.Type.semibold else NativeTokens.Type.medium
+        segRelayBtn.elevation = if (relay && !palette.isDark) NativeUi.dpF(this, 2f) else 0f
+
+        hostRowTitle.text = if (relay) "中继地址" else "电脑地址"
+        roomRowContainer.visibility = if (relay) View.VISIBLE else View.GONE
+        roomDivider.visibility = if (relay) View.VISIBLE else View.GONE
     }
 
     private fun launchFromForm() {
@@ -456,7 +1051,7 @@ class MainActivity : AppCompatActivity() {
             .apply()
 
         val dev = SavedDevice(alias, useRelay, host, port, room, secret)
-        if (saveDeviceCheck.isChecked) {
+        if (saveDeviceSwitch.isChecked) {
             upsertDevice(dev)
             renderSavedDevices()
         }
@@ -464,6 +1059,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun openSession(dev: SavedDevice) {
+        AppLogger.i("Connect", "启动远程会话: ${dev.displayTitle()} (${if (dev.useRelay) "中继 room=${dev.room}" else "直连"} ${dev.host}:${dev.port})")
         val intent = Intent(this, RemoteSessionActivity::class.java).apply {
             putExtra("use_relay", dev.useRelay)
             putExtra("host", dev.host)
@@ -473,44 +1069,4 @@ class MainActivity : AppCompatActivity() {
         }
         startActivity(intent)
     }
-
-    private fun fieldLabel(text: String): TextView = TextView(this).apply {
-        this.text = text
-        setTextColor(Color.parseColor("#CBD5E1"))
-        textSize = 13f
-        setTypeface(null, Typeface.BOLD)
-    }
-
-    private fun styledInput(initial: String, hintText: String): EditText = EditText(this).apply {
-        setText(initial)
-        hint = hintText
-        setTextColor(Color.parseColor("#F8FAFC"))
-        setHintTextColor(Color.parseColor("#64748B"))
-        textSize = 15f
-        background = roundedBg("#101622", "#2D384D", 10)
-        setPadding(dp(12), dp(11), dp(12), dp(11))
-        isSingleLine = true
-    }
-
-    private fun roundedBg(fillHex: String, strokeHex: String?, radiusDp: Int): GradientDrawable {
-        return GradientDrawable().apply {
-            setColor(Color.parseColor(fillHex))
-            cornerRadius = dp(radiusDp).toFloat()
-            if (strokeHex != null) {
-                setStroke(dp(1), Color.parseColor(strokeHex))
-            }
-        }
-    }
-
-    private fun marginParams(top: Int = 0, bottom: Int = 0): LinearLayout.LayoutParams {
-        return LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply {
-            topMargin = dp(top)
-            bottomMargin = dp(bottom)
-        }
-    }
-
-    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 }

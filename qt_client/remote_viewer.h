@@ -49,7 +49,9 @@ class QStackedWidget;
 class QTimer;
 class HomePage;
 class SessionToolbar;
+class FloatingBall;
 class ShareHostDialog;
+class UpdateChecker;
 
 class RemoteViewer : public QWidget
 {
@@ -100,6 +102,11 @@ private:
     void onOpenMobileDrop();
     void onOpenReceiveDir();
     void onOpenSettings();
+    void onOpenLogs();
+    void onCheckUpdates();
+    void onToggleFloatingBall();
+    void bringMainWindowToFront();
+    void onQuickUriConnect(const QString &rawText);
     void rememberRequestFromConfig();
     void applyScaleMode();
     void positionChrome();
@@ -182,7 +189,10 @@ private:
     QStackedWidget *stack = nullptr;
     HomePage *homePage = nullptr;
     ConnectPage *connectPage = nullptr;
+    FloatingBall *floatingBall = nullptr;
     ShareHostDialog *shareHostDialog = nullptr;
+    UpdateChecker *updateChecker = nullptr;
+    QString lastConnectDetail;
     QWidget *sessionPage = nullptr;
     SessionToolbar *toolbar = nullptr;
     QScrollArea *scroll = nullptr;
@@ -195,6 +205,7 @@ private:
     QLabel *overlayTitle = nullptr;
     QLabel *overlayDetail = nullptr;
     QPushButton *overlayBackButton = nullptr;
+    QPushButton *overlayRetryButton = nullptr;
     QShortcut *escShortcut = nullptr;
     ConnectRequest lastRequest;
     bool notedRecent = false;
