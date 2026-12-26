@@ -172,14 +172,14 @@ class LogViewerActivity : AppCompatActivity() {
             textSize = 15f
             typeface = NativeTokens.Type.semibold
             gravity = Gravity.CENTER
-            background = NativeUi.glassDrawable(this@LogViewerActivity, palette, NativeTokens.Radius.CAPSULE, solid = true)
+            background = NativeUi.glassDrawable(this@LogViewerActivity, palette, NativeTokens.Radius.FULL, clear = false)
             elevation = NativeUi.dpF(this@LogViewerActivity, 4f)
             isClickable = true
             isFocusable = true
             NativeUi.applyPressFeedback(this)
             setOnClickListener { copyLogs() }
         }
-        val shareBtn = NativeUi.createPrimaryGlowButton(this, palette, "分享日志") {
+        val shareBtn = NativeUi.createPrimaryCapsuleButton(this, palette, "分享日志") {
             shareLogs()
         }
         bottomBar.addView(copyBtn, LinearLayout.LayoutParams(0, NativeUi.dp(this, 50), 1f).apply {

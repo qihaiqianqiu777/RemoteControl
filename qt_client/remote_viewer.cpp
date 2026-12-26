@@ -997,8 +997,7 @@ void RemoteViewer::setConnectionStatus(QString status)
 {
     QString shortTitle = status;
     QString explicitDetail;
-    const int nl = status.indexOf('
-');
+    const int nl = status.indexOf('\n');
     if (nl >= 0)
     {
         shortTitle = status.left(nl).trimmed();
@@ -1023,8 +1022,7 @@ void RemoteViewer::setConnectionStatus(QString status)
         color = "#f87171";
         setOverlay(true, "共享密钥认证失败",
                    explicitDetail.isEmpty()
-                       ? QStringLiteral("已连上目标主机，但安全密码校验未通过。
-请核对电脑端「共享本机」里显示的固定安全密码。")
+                       ? QStringLiteral("已连上目标主机，但安全密码校验未通过。\n请核对电脑端「共享本机」里显示的固定安全密码。")
                        : explicitDetail,
                    true);
     }
@@ -1050,10 +1048,7 @@ void RemoteViewer::setConnectionStatus(QString status)
         setOverlay(true, connectionStatus,
                    lastConnectDetail.isEmpty()
                        ? QStringLiteral("正在与被控端建立加密通道...")
-                       : (QStringLiteral("正在自动重试...
-
-上次失败原因：
-") + lastConnectDetail),
+                       : (QStringLiteral("正在自动重试...\n\n上次失败原因：\n") + lastConnectDetail),
                    true);
     }
     if (toolbar != nullptr)

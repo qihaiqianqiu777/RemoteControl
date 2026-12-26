@@ -63,7 +63,7 @@ Filename: "{app}\RemoteQtClient.exe"; Description: "Launch RemoteControl (立即
 const
   DRIVE_FIXED = 3;
 
-function GetDriveTypeW(lpRootPathName: string): UINT;
+function GetDriveTypeW(lpRootPathName: string): Cardinal;
   external 'GetDriveTypeW@kernel32.dll stdcall';
 
 function GetDefaultInstallDir(Param: string): string;

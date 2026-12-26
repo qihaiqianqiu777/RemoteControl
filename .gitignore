@@ -35,3 +35,7 @@ CMakeLists.txt.user.*
 android_client/.gradle/
 android_client/build/
 android_client/app/build/
+
+android_client/.gradle/
+android_client/build/
+android_client/app/build/

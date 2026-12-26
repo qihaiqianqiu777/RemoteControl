@@ -88,8 +88,7 @@ QString buildConnectErrorStatus(const ConnectDiag &diag, const std::string &host
 
     if (diag.dnsFailed)
     {
-        return QStringLiteral("无法解析地址 %1
-请检查 IP 或域名是否拼写正确、是否有多余空格，以及本机网络连接是否正常。")
+        return QStringLiteral("无法解析地址 %1\n请检查 IP 或域名是否拼写正确、是否有多余空格，以及本机网络连接是否正常。")
             .arg(endpoint);
     }
 
@@ -109,38 +108,28 @@ QString buildConnectErrorStatus(const ConnectDiag &diag, const std::string &host
     {
         if (useRelay)
         {
-            return QStringLiteral("目标拒绝连接（错误码 %1）
-已找到中继主机 %2，但中继服务未在该端口监听。
-请检查：① 服务器上 RemoteRelay 是否正在运行；② 端口是否一致（默认 9000）；③ 云服务器安全组/防火墙是否放行。")
+            return QStringLiteral("目标拒绝连接（错误码 %1）\n已找到中继主机 %2，但中继服务未在该端口监听。\n请检查：① 服务器上 RemoteRelay 是否正在运行；② 端口是否一致（默认 9000）；③ 云服务器安全组/防火墙是否放行。")
                 .arg(diag.errCode).arg(endpoint);
         }
-        return QStringLiteral("目标拒绝连接（错误码 %1）
-已找到主机 %2，但对方端口未监听。
-请检查：① 对方电脑是否已点击「共享本机」启动被控端；② 端口号是否一致（直连默认 9999）；③ 对方防火墙是否拦截了该端口。")
+        return QStringLiteral("目标拒绝连接（错误码 %1）\n已找到主机 %2，但对方端口未监听。\n请检查：① 对方电脑是否已点击「共享本机」启动被控端；② 端口号是否一致（直连默认 9999）；③ 对方防火墙是否拦截了该端口。")
             .arg(diag.errCode).arg(endpoint);
     }
     if (timedOut)
     {
-        return QStringLiteral("连接超时（错误码 %1）
-等待 %2（%3）响应超时。
-请检查：① 双方是否在同一局域网或已连入同一虚拟局域网（如 Tailscale）；② IP 地址是否已变动；③ 对方防火墙是否静默丢弃了连接。")
+        return QStringLiteral("连接超时（错误码 %1）\n等待 %2（%3）响应超时。\n请检查：① 双方是否在同一局域网或已连入同一虚拟局域网（如 Tailscale）；② IP 地址是否已变动；③ 对方防火墙是否静默丢弃了连接。")
             .arg(diag.errCode).arg(roleName, endpoint);
     }
     if (unreachable)
     {
-        return QStringLiteral("网络不可达（错误码 %1）
-当前网络无法路由到 %2。
-请检查本机 Wi-Fi/网线连接，或跨网场景下改用「跨网中继 / Tailscale」模式。")
+        return QStringLiteral("网络不可达（错误码 %1）\n当前网络无法路由到 %2。\n请检查本机 Wi-Fi/网线连接，或跨网场景下改用「跨网中继 / Tailscale」模式。")
             .arg(diag.errCode).arg(endpoint);
     }
     if (reset)
     {
-        return QStringLiteral("连接被对方重置（错误码 %1）
-与 %2 建立连接后被立即断开，请确认双方 TLS 加密开关设置一致。")
+        return QStringLiteral("连接被对方重置（错误码 %1）\n与 %2 建立连接后被立即断开，请确认双方 TLS 加密开关设置一致。")
             .arg(diag.errCode).arg(endpoint);
     }
-    return QStringLiteral("连接失败（错误码 %1）
-无法连接到 %2（%3），请检查目标是否在线以及网络配置。")
+    return QStringLiteral("连接失败（错误码 %1）\n无法连接到 %2（%3），请检查目标是否在线以及网络配置。")
         .arg(diag.errCode).arg(roleName, endpoint);
 }
 
@@ -621,9 +610,7 @@ RemoteViewer::SessionResult RemoteViewer::connectOnce()
         if (!SocketUtils::recvPacket(sock, candidate) || candidate.header.cmd != CMD_RELAY_CANDIDATE || candidate.body.size() < 4)
         {
             Log::warn("relay candidate missing for room: " + config.room);
-            postStatus(QStringLiteral("中继房间暂无在线被控端
-已连通中继服务器，但房间「%1」当前没有等待连接的电脑。
-请确认被控端已勾选「外网中继模式」且房间名完全一致。")
+            postStatus(QStringLiteral("中继房间暂无在线被控端\n已连通中继服务器，但房间「%1」当前没有等待连接的电脑。\n请确认被控端已勾选「外网中继模式」且房间名完全一致。")
                            .arg(QString::fromStdString(config.room)));
             closeCurrentSocket();
             return SessionResult::ConnectFailed;
