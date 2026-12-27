@@ -68,16 +68,16 @@ function GetDriveTypeW(lpRootPathName: string): Cardinal;
 
 function GetDefaultInstallDir(Param: string): string;
 var
-  DriveLetter: Char;
+  DriveCode: Integer;
   RootPath: string;
 begin
   { Automatically pick the first available non-C fixed drive (D:\RemoteControl, E:\RemoteControl, ...) }
-  for DriveLetter := 'D' to 'Z' do
+  for DriveCode := 68 to 90 do
   begin
-    RootPath := DriveLetter + ':\';
+    RootPath := Chr(DriveCode) + ':\';
     if GetDriveTypeW(RootPath) = DRIVE_FIXED then
     begin
-      Result := DriveLetter + ':\RemoteControl';
+      Result := Chr(DriveCode) + ':\RemoteControl';
       Exit;
     end;
   end;
